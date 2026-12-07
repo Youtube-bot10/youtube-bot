@@ -167,7 +167,7 @@ def generate_master_outline(past_report, past_topics):
     }}
     """
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.1-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
@@ -207,7 +207,7 @@ def generate_chapter_scenes(outline, chapter, chapter_idx):
     for attempt in range(3):
         try:
             resp = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.1-flash-lite",
                 contents=prompt,
                 config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
@@ -238,7 +238,7 @@ def monetization_safety_check(outline, all_chapters_scenes):
     JSON return karo: {{"safe": true, "score": 92, "reason": "ok"}}
     """
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.1-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
