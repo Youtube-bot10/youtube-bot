@@ -1,0 +1,53 @@
+name: Daily 15-Min AI YouTube Bot (Free)
+
+on:
+  schedule:
+    - cron: '30 1 * * *'  # Roz subah 7:00 AM IST apne aap chalega
+  workflow_dispatch:      # Manual 1-click run button
+
+permissions:
+  contents: write
+
+jobs:
+  generate_and_upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg & Fonts
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+          pip install -r requirements.txt
+
+      - name: Run Daily 15-Min Video + Short Bot
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          UPLOAD_SHORT_TOO: "true"
+        run: python bot.py
+
+      - name: Upload Thumbnail Kit & Subtitles
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-creator-kit
+          path: |
+            output/thumbnail_bg.jpg
+            output/thumbnail_text.txt
+            output/captions.srt
+
+      - name: Save History Back to GitHub
+        run: |
+          git config user.name "AI-YouTube-Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add history.json
+          git commit -m "Update daily video history" || exit 0
+          git push
