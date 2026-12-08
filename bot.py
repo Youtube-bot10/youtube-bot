@@ -269,7 +269,6 @@ async def create_studio_voice(text, speaker, mood, output_wav):
     raw_mp3 = output_wav + ".raw.mp3"
     clean_text = clean_tts_text(text)
 
-    # Small pause prevents Edge-TTS rate-limiting on GitHub shared IPs
     await asyncio.sleep(1.1)
 
     alt_voice = "hi-IN-SwaraNeural" if cfg["voice"] == "hi-IN-MadhurNeural" else "hi-IN-MadhurNeural"
@@ -297,7 +296,6 @@ async def create_studio_voice(text, speaker, mood, output_wav):
             print(f"  Edge-TTS retry {i+1}/5 ({v_name}) after {wait_sec}s: {type(e).__name__}")
             await asyncio.sleep(wait_sec)
 
-    # Bulletproof free backup (gTTS) if Microsoft temporarily blocks a single scene
     if not tts_success:
         print("  Switching to gTTS backup for this scene so run continues smoothly...")
         tts_obj = gTTS(text=clean_text, lang="hi", slow=False)
@@ -387,7 +385,6 @@ def generate_cinematic_bgm(output_wav="bgm.wav", duration_sec=90):
 
 def generate_sfx():
     sr = 44100
-    # 1. Soft transition whoosh
     dur = 0.38
     t = np.linspace(0, dur, int(sr * dur), endpoint=False)
     noise = np.random.normal(0, 1, len(t))
@@ -403,7 +400,6 @@ def generate_sfx():
         wf.setframerate(sr)
         wf.writeframes((stereo * 32767).astype(np.int16).tobytes())
 
-    # 2. Gentle singing bowl chime for chapter headers
     dur_c = 2.2
     tc = np.linspace(0, dur_c, int(sr * dur_c), endpoint=False)
     chime = (
@@ -424,7 +420,6 @@ def generate_sfx():
 
 # --- VISUAL ENGINE: BRIGHT, CLEAR ARTWORK + AUTO-BRIGHTNESS GUARD (NO BLACK SCREENS!) ---
 def validate_and_brighten_image(img_path, target_w, target_h):
-    """Validates image isn't corrupt or solid-black, and lifts dark images so visuals stay crisp & visible."""
     im = Image.open(img_path).convert("RGB")
     if im.size[0] < 320 or im.size[1] < 320:
         return False
@@ -448,7 +443,6 @@ def validate_and_brighten_image(img_path, target_w, target_h):
 
 
 def make_safe_fallback_image(output_path, prev_valid_img, width, height):
-    """Never produces a black screen: either re-crops previous valid bright art or draws warm sunlit parchment."""
     if prev_valid_img and os.path.exists(prev_valid_img):
         try:
             im = Image.open(prev_valid_img).convert("RGB")
@@ -563,7 +557,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def render_chapter_card(chapter_num, chapter_title, bg_img_path, out_mp4):
-    """Renders a softly-blurred artwork chapter header (NO black screen)."""
     dur = 2.2
     fps = 24
     card_bg = f"work/card_bg_{chapter_num}.jpg"
@@ -681,7 +674,11 @@ def format_timestamp(sec):
     return f"{m:02d}:{s:02d}"
 
 
-def upload_to_youtube(yt, video_file, title, description, tags):
+# --- RESUMABLE CHUNKED YOUTUBE UPLOAD (FIXES BROKEN PIPE ERROR) ---
+def upload_to_youtube(video_file, title, description, tags):
+    file_mb = os.path.getsize(video_file) / (1024 * 1024)
+    print(f"Uploading {video_file} ({file_mb:.1f} MB) in 8 MB resumable chunks...")
+
     body = {
         "snippet": {
             "title": title[:95],
@@ -694,10 +691,41 @@ def upload_to_youtube(yt, video_file, title, description, tags):
             "selfDeclaredMadeForKids": False,
         },
     }
-    media = MediaFileUpload(video_file, chunksize=-1, resumable=True)
-    req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
-    res = req.execute()
-    return res["id"]
+
+    for outer_try in range(3):
+        try:
+            # Fresh YouTube client & fresh OAuth token right before upload
+            yt_fresh = get_youtube_client()
+            media = MediaFileUpload(
+                video_file,
+                mimetype="video/mp4",
+                chunksize=8 * 1024 * 1024,
+                resumable=True,
+            )
+            req = yt_fresh.videos().insert(part="snippet,status", body=body, media_body=media)
+
+            response = None
+            chunk_retries = 0
+            while response is None:
+                try:
+                    status, response = req.next_chunk()
+                    chunk_retries = 0
+                    if status:
+                        print(f"  Upload progress: {int(status.progress() * 100)}%")
+                except Exception as chunk_err:
+                    chunk_retries += 1
+                    if chunk_retries > 5:
+                        raise
+                    wait_s = 5 * chunk_retries
+                    print(f"  Chunk retry {chunk_retries}/5 after {wait_s}s: {type(chunk_err).__name__}")
+                    time.sleep(wait_s)
+
+            return response["id"]
+        except Exception as e:
+            print(f"Upload attempt {outer_try+1}/3 failed: {type(e).__name__}: {e}")
+            if outer_try == 2:
+                raise
+            time.sleep(10)
 
 
 async def main():
@@ -796,7 +824,7 @@ async def main():
 
     print("3. Long Video YouTube par Private upload ho raha hai...")
     video_id = upload_to_youtube(
-        yt, long_mp4, blueprint["title"], full_description, blueprint.get("tags", [])
+        long_mp4, blueprint["title"], full_description, blueprint.get("tags", [])
     )
     print(f"Long Video Uploaded! ID: {video_id}")
 
@@ -837,7 +865,7 @@ async def main():
             merge_with_bgm(short_clips, short_mp4, bgm_path="bgm.wav")
             short_title = f"{short_data.get('short_title', blueprint['topic'])} #Shorts"
             short_desc = f"{blueprint['description_intro']}\n\nFull Video: https://youtu.be/{video_id}\n#Shorts #HindiStory"
-            short_id = upload_to_youtube(yt, short_mp4, short_title, short_desc, blueprint.get("tags", []))
+            short_id = upload_to_youtube(short_mp4, short_title, short_desc, blueprint.get("tags", []))
             print(f"Short Uploaded! ID: {short_id}")
     except Exception as e:
         print(f"Short skip hua (Long video safe hai): {e}")
