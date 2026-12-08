@@ -35,7 +35,6 @@ TOPIC_PILLARS = [
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Dynamic voice moods so narration feels natural, warm, and engaging
 VOICE_PROFILES = {
     ("narrator", "hook"):       {"voice": "hi-IN-MadhurNeural", "rate": "+7%", "pitch": "+1Hz"},
     ("narrator", "intense"):    {"voice": "hi-IN-MadhurNeural", "rate": "+6%", "pitch": "+0Hz"},
@@ -61,31 +60,40 @@ def safe_json_parse(raw_text):
     text = (raw_text or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start != -1 and end != -1:
-            return json.loads(text[start:end + 1])
-        raise
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1:
+        text = text[start:end + 1]
+    # Fix trailing commas before } or ]
+    text = re.sub(r",\s*([}\]])", r"\1", text)
+    return json.loads(text)
 
 
 def gemini_json(prompt):
-    models = ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    models = ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview"]
+    wait_times = [10, 25, 45, 60]
+    last_err = None
     for model_name in models:
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
-                    config={"response_mime_type": "application/json"},
+                    config={
+                        "response_mime_type": "application/json",
+                        "temperature": 0.75,
+                    },
                 )
-                return safe_json_parse(response.text)
+                raw = response.text or ""
+                if not raw.strip():
+                    raise ValueError("Empty response from Gemini")
+                return safe_json_parse(raw)
             except Exception as e:
-                print(f"Gemini ({model_name}, try {attempt+1}) error: {e}")
-                time.sleep(4)
-    raise RuntimeError("Saare Gemini models fail ho gaye.")
+                last_err = e
+                wait_s = wait_times[min(attempt, len(wait_times) - 1)]
+                print(f"Gemini ({model_name}, try {attempt+1}/4) error: {type(e).__name__}: {str(e)[:180]} -> waiting {wait_s}s...")
+                time.sleep(wait_s)
+    raise RuntimeError(f"Saare Gemini models fail ho gaye: {last_err}")
 
 
 def get_youtube_client():
@@ -191,7 +199,7 @@ def plan_episode(past_report, past_topics, history):
     return blueprint
 
 
-# --- STEP 2: WRITE EACH CHAPTER SEPARATELY (14 Tight Scenes/Chapter = 70 Scenes = ~11-14 Min) ---
+# --- STEP 2: WRITE EACH CHAPTER SEPARATELY (12 Scenes/Chapter = 60 Scenes = ~10-13 Min) ---
 def write_chapter_scenes(blueprint, chapter, prev_ending=""):
     prompt = f"""
     Tum Hindi ke best conversational storyteller ho. Ek dost ki tarah baat karo—koi boring lecture ya bhari-bharkam kitabi bhasha nahi!
@@ -202,18 +210,19 @@ def write_chapter_scenes(blueprint, chapter, prev_ending=""):
     Pichle chapter ki aakhiri line: "{prev_ending}"
 
     STRICT ANTI-BOREDOM RULES:
-    1. Is chapter ke liye exact **14 tej-raftar scenes** likho (har scene mein **20 se 28 Hindi words**).
+    1. Is chapter ke liye exact **12 tej-raftar scenes** likho (har scene mein **22 se 30 Hindi words**).
     2. Bolchaal ki natural Hindi-Urdu use karo, chhote punchy vakya aur natural pauses (`...`, `—`, `?`) daalo taaki voice insaan jaisi lage.
-    3. Har 4–5 scenes ke baad ek **Pattern Interrupt / Curiosity Re-Hook** daalo (jaise "लेकिन रुकिए...", "यहीं पर पूरा खेल पलट जाता है...", "ज़रा एक पल के लिए सोचो...").
+    3. Har 4 scenes ke baad ek **Pattern Interrupt / Curiosity Re-Hook** daalo (jaise "लेकिन रुकिए...", "यहीं पर पूरा खेल पलट जाता है...", "ज़रा एक पल के लिए सोचो...").
     4. Rozmarra ke relatable examples daalo (naya phone, raat ko overthinking, cinema hall ka parda, traffic ka gussa).
-    5. Har scene ke liye choose karo:
+    5. JSON ke andar double quotes (`"`) ka use mat karna, single quotes (`'`) use karna.
+    6. Har scene ke liye choose karo:
        - "speaker": "narrator", "sage", "seeker", ya "female"
        - "mood": "hook", "intense", "calm", ya "reflection"
        - "overlay_type":
-         * "quote" -> jab koi zabardast dialogue ya shloka ho (chapter mein 3 scenes). "overlay_text" mein max 10 Hindi words.
-         * "keyword" -> jab koi bada concept aaye (chapter mein 2-3 scenes, jaise "साक्षी भाव", "अहंकार का जाल"). "overlay_text" mein 1-3 words.
+         * "quote" -> jab koi zabardast dialogue ya shloka ho (chapter mein 2-3 scenes). "overlay_text" mein max 10 Hindi words.
+         * "keyword" -> jab koi bada concept aaye (chapter mein 2 scenes, jaise "साक्षी भाव", "अहंकार का जाल"). "overlay_text" mein 1-3 words.
          * "none" -> baaki scenes mein clean full-screen visual ("overlay_text": "").
-    6. "image_prompt": Bright, clear, visually rich English scene description (well-lit warm sunlight, lamps, palaces, temples, expressive characters — NO dark/pitch-black shadows, NO blood/gore, NO text).
+    7. "image_prompt": Bright, clear, visually rich English scene description (well-lit warm sunlight, lamps, palaces, temples, expressive characters — NO dark/pitch-black shadows, NO blood/gore, NO text).
 
     Sirf valid JSON return karo:
     {{
@@ -230,7 +239,7 @@ def write_chapter_scenes(blueprint, chapter, prev_ending=""):
     }}
     """
     data = gemini_json(prompt)
-    return data.get("scenes", [])[:15]
+    return data.get("scenes", [])[:12]
 
 
 def write_short_script(blueprint):
@@ -342,7 +351,6 @@ def get_duration(file_path):
 
 
 def generate_cinematic_bgm(output_wav="bgm.wav", duration_sec=90):
-    """Generates a gentle, warm documentary ambient pad (100% copyright-free)."""
     sr = 44100
     t = np.linspace(0, duration_sec, int(sr * duration_sec), endpoint=False)
     signal = np.zeros_like(t)
@@ -418,7 +426,7 @@ def generate_sfx():
         wf.writeframes((stereo_c * 32767).astype(np.int16).tobytes())
 
 
-# --- VISUAL ENGINE: BRIGHT, CLEAR ARTWORK + AUTO-BRIGHTNESS GUARD (NO BLACK SCREENS!) ---
+# --- VISUAL ENGINE: BRIGHT, CLEAR ARTWORK + AUTO-BRIGHTNESS GUARD ---
 def validate_and_brighten_image(img_path, target_w, target_h):
     im = Image.open(img_path).convert("RGB")
     if im.size[0] < 320 or im.size[1] < 320:
@@ -674,7 +682,6 @@ def format_timestamp(sec):
     return f"{m:02d}:{s:02d}"
 
 
-# --- RESUMABLE CHUNKED YOUTUBE UPLOAD (FIXES BROKEN PIPE ERROR) ---
 def upload_to_youtube(video_file, title, description, tags):
     file_mb = os.path.getsize(video_file) / (1024 * 1024)
     print(f"Uploading {video_file} ({file_mb:.1f} MB) in 8 MB resumable chunks...")
@@ -694,7 +701,6 @@ def upload_to_youtube(video_file, title, description, tags):
 
     for outer_try in range(3):
         try:
-            # Fresh YouTube client & fresh OAuth token right before upload
             yt_fresh = get_youtube_client()
             media = MediaFileUpload(
                 video_file,
@@ -755,11 +761,19 @@ async def main():
     for c_idx, chap in enumerate(blueprint["chapters"]):
         c_num = chap["chapter_num"]
         print(f"\n--- Chapter {c_num}/{total_chapters}: {chap['title_hindi']} ---")
-        timestamps_lines.append(f"{format_timestamp(current_sec)} {chap['title_en']} ({chap['title_hindi']})")
 
-        scenes = write_chapter_scenes(blueprint, chap, prev_ending=prev_ending)
+        try:
+            scenes = write_chapter_scenes(blueprint, chap, prev_ending=prev_ending)
+        except Exception as chap_err:
+            print(f"Chapter {c_num} script skip hua ({chap_err}) — ab tak bane hue chapters se video complete kar rahe hain...")
+            if len(all_clips) >= 12:
+                break
+            raise
+
         if not scenes:
             continue
+
+        timestamps_lines.append(f"{format_timestamp(current_sec)} {chap['title_en']} ({chap['title_hindi']})")
 
         first_chap_img = f"work/chap_first_{c_num}.jpg"
         ok_first = download_artwork(
