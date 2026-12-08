@@ -9,6 +9,7 @@ import subprocess
 import requests
 import numpy as np
 import edge_tts
+from gtts import gTTS
 from datetime import datetime, timezone, timedelta
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from google import genai
@@ -256,17 +257,56 @@ def write_short_script(blueprint):
     return gemini_json(prompt)
 
 
-# --- AUDIO ENGINE: WARM STUDIO PODCAST VOICE MASTERING ---
+# --- AUDIO ENGINE: RESILIENT EDGE-TTS (5 RETRIES + GTTS FALLBACK) + STUDIO MASTERING ---
+def clean_tts_text(text):
+    t = (text or "").replace("—", ", ").replace("–", ", ").replace("*", "").replace("#", "")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t if len(t) > 1 else "आगे सुनिए।"
+
+
 async def create_studio_voice(text, speaker, mood, output_wav):
     cfg = VOICE_PROFILES.get((speaker, mood)) or VOICE_PROFILES.get((speaker, "calm")) or VOICE_PROFILES[("narrator", "calm")]
     raw_mp3 = output_wav + ".raw.mp3"
+    clean_text = clean_tts_text(text)
 
-    clean_text = re.sub(r"\s+", " ", text).strip()
-    comm = edge_tts.Communicate(clean_text, cfg["voice"], rate=cfg["rate"], pitch=cfg["pitch"])
-    await comm.save(raw_mp3)
+    # Small pause prevents Edge-TTS rate-limiting on GitHub shared IPs
+    await asyncio.sleep(1.1)
 
-    # Studio mastering chain (fixed comma before areverse + linear threshold 0.125 for acompressor)
+    alt_voice = "hi-IN-SwaraNeural" if cfg["voice"] == "hi-IN-MadhurNeural" else "hi-IN-MadhurNeural"
+    attempts = [
+        (cfg["voice"], cfg["rate"], cfg["pitch"]),
+        (cfg["voice"], cfg["rate"], cfg["pitch"]),
+        (cfg["voice"], "+3%", "+0Hz"),
+        (alt_voice,    "+3%", "+0Hz"),
+        ("hi-IN-MadhurNeural", "+0%", "+0Hz"),
+    ]
+
+    used_gtts = False
+    tts_success = False
+    for i, (v_name, v_rate, v_pitch) in enumerate(attempts):
+        try:
+            if os.path.exists(raw_mp3):
+                os.remove(raw_mp3)
+            comm = edge_tts.Communicate(clean_text, v_name, rate=v_rate, pitch=v_pitch)
+            await comm.save(raw_mp3)
+            if os.path.exists(raw_mp3) and os.path.getsize(raw_mp3) > 1500:
+                tts_success = True
+                break
+        except Exception as e:
+            wait_sec = 3 * (i + 1)
+            print(f"  Edge-TTS retry {i+1}/5 ({v_name}) after {wait_sec}s: {type(e).__name__}")
+            await asyncio.sleep(wait_sec)
+
+    # Bulletproof free backup (gTTS) if Microsoft temporarily blocks a single scene
+    if not tts_success:
+        print("  Switching to gTTS backup for this scene so run continues smoothly...")
+        tts_obj = gTTS(text=clean_text, lang="hi", slow=False)
+        tts_obj.save(raw_mp3)
+        used_gtts = True
+
+    tempo_prefix = "atempo=1.12," if used_gtts else ""
     af = (
+        f"{tempo_prefix}"
         "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB,"
         "areverse,"
         "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB,"
@@ -285,10 +325,9 @@ async def create_studio_voice(text, speaker, mood, output_wav):
         if not os.path.exists(output_wav) or os.path.getsize(output_wav) < 4000:
             raise RuntimeError("Empty mastered audio")
     except Exception:
-        # Safe fallback mastering so run never breaks on an unusual clip
         run_ffmpeg([
             "ffmpeg", "-y", "-i", raw_mp3,
-            "-af", "highpass=f=75,dynaudnorm=f=150:g=15:p=0.90",
+            "-af", f"{tempo_prefix}highpass=f=75,dynaudnorm=f=150:g=15:p=0.90",
             "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", output_wav
         ])
 
