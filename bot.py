@@ -1,87 +1,92 @@
 import os
+import re
 import json
 import time
-import random
+import wave
 import asyncio
-import textwrap
 import urllib.parse
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
 import requests
+import numpy as np
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont
+from datetime import datetime, timezone, timedelta
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 from google import genai
-from google.genai import types
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CONFIGURATION (100% FREE LIFETIME STACK) =================
+# --- CONFIG ---
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "")  # Free Pexels key (highly recommended)
-YT_CLIENT_ID = os.environ["YT_CLIENT_ID"]
-YT_CLIENT_SECRET = os.environ["YT_CLIENT_SECRET"]
-YT_REFRESH_TOKEN = os.environ["YT_REFRESH_TOKEN"]
-UPLOAD_SHORT_TOO = os.getenv("UPLOAD_SHORT_TOO", "true").lower() == "true"
+CLIENT_ID = os.environ["YT_CLIENT_ID"]
+CLIENT_SECRET = os.environ["YT_CLIENT_SECRET"]
+REFRESH_TOKEN = os.environ["YT_REFRESH_TOKEN"]
 
-NICHE = "Hidden Indian Philosophy, Forgotten History & Deep Human Psychology Explained in Simple Conversational Hindi"
-HISTORY_FILE = "history.json"
-BGM_PATH = "assets/ambient_music.mp3"  # Optional: YouTube Audio Library ka 1 free calm track
+NICHE = "Famous Indian Philosophy, Controversial Ancient Books, Dark Human Psychology & Untold History (Hindi)"
+
+TOPIC_PILLARS = [
+    "Famous or Controversial Indian Ancient Books & Their Real Meaning (e.g. Ashtavakra Gita, Garuda Purana, Chanakya Niti, Shiv Sutra, Katha Upanishad, Yoga Vasistha, Vigyan Bhairav Tantra, Avadhuta Gita, Vidura Niti, Arthashastra)",
+    "Deep Human Psychology & Modern Mind Traps via Ancient Wisdom (e.g. Ego Death, Why Overthinking Ruins Peace, Dopamine & Desire Trap, Fear of Being Alone, Manipulation & Attachment, Bhagavad Gita vs Stoicism, Why Intelligent People Feel Empty)",
+    "Untold Psychological Angles of Famous Indian History & Epics (e.g. Karna's Biggest Psychological Flaw, Lost Library of Nalanda, Emperor Ashoka's Real Transformation, Bhishma's Dilemma of Duty, Chola Empire's Forgotten Brilliance, Ashwatthama's Curse & Mind)",
+    "Mysteries of Mind, Dreams & Consciousness (e.g. Maya vs Simulation Theory, Ancient Yoga & Lucid Dreaming, Near-Death Experience & Awareness, Why Time Feels Faster With Age, Power of Silence & Vipassana)",
+]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Multi-Character Free Neural Hindi Voices (Edge-TTS)
-VOICES = {
-    "narrator":    {"voice": "hi-IN-MadhurNeural", "rate": "-5%", "pitch": "-2Hz"},
-    "sage":        {"voice": "hi-IN-MadhurNeural", "rate": "-10%", "pitch": "-6Hz"},
-    "character_m": {"voice": "hi-IN-MadhurNeural", "rate": "+1%", "pitch": "+4Hz"},
-    "character_f": {"voice": "hi-IN-SwaraNeural",  "rate": "-3%", "pitch": "+0Hz"},
+# Dynamic voice moods so narration feels natural, warm, and engaging
+VOICE_PROFILES = {
+    ("narrator", "hook"):       {"voice": "hi-IN-MadhurNeural", "rate": "+7%", "pitch": "+1Hz"},
+    ("narrator", "intense"):    {"voice": "hi-IN-MadhurNeural", "rate": "+6%", "pitch": "+0Hz"},
+    ("narrator", "calm"):       {"voice": "hi-IN-MadhurNeural", "rate": "+3%", "pitch": "-1Hz"},
+    ("narrator", "reflection"): {"voice": "hi-IN-MadhurNeural", "rate": "+1%", "pitch": "-2Hz"},
+    ("sage", "calm"):           {"voice": "hi-IN-MadhurNeural", "rate": "+1%", "pitch": "-3Hz"},
+    ("sage", "intense"):        {"voice": "hi-IN-MadhurNeural", "rate": "+3%", "pitch": "-3Hz"},
+    ("seeker", "intense"):      {"voice": "hi-IN-MadhurNeural", "rate": "+7%", "pitch": "+3Hz"},
+    ("seeker", "calm"):         {"voice": "hi-IN-MadhurNeural", "rate": "+5%", "pitch": "+2Hz"},
+    ("female", "calm"):         {"voice": "hi-IN-SwaraNeural",  "rate": "+4%", "pitch": "+0Hz"},
+    ("female", "intense"):      {"voice": "hi-IN-SwaraNeural",  "rate": "+6%", "pitch": "+1Hz"},
 }
 
 
-# ================= HELPERS =================
-def load_font(size):
-    for fpath in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "arial.ttf",
-    ]:
-        if os.path.exists(fpath):
-            return ImageFont.truetype(fpath, size)
-    return ImageFont.load_default()
+def safe_json_parse(raw_text):
+    text = (raw_text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1:
+            return json.loads(text[start:end + 1])
+        raise
 
 
-def fmt_timestamp(seconds):
-    total = int(seconds)
-    m, s = divmod(total, 60)
-    return f"{m:02d}:{s:02d}"
+def gemini_json(prompt):
+    models = ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    for model_name in models:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config={"response_mime_type": "application/json"},
+                )
+                return safe_json_parse(response.text)
+            except Exception as e:
+                print(f"Gemini ({model_name}, try {attempt+1}) error: {e}")
+                time.sleep(4)
+    raise RuntimeError("Saare Gemini models fail ho gaye.")
 
 
-def fmt_srt_time(seconds):
-    ms = int((seconds - int(seconds)) * 1000)
-    total = int(seconds)
-    h, rem = divmod(total, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
-def get_audio_duration(path):
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", path
-    ]
-    return float(subprocess.check_output(cmd).decode().strip())
-
-
-# ================= 1. YOUTUBE AUTH & SELF-LEARNING ANALYTICS =================
 def get_youtube_client():
     creds = Credentials(
         token=None,
-        refresh_token=YT_REFRESH_TOKEN,
+        refresh_token=REFRESH_TOKEN,
         token_uri="https://oauth2.googleapis.com/token",
-        client_id=YT_CLIENT_ID,
-        client_secret=YT_CLIENT_SECRET,
+        client_id=CLIENT_ID,
+        client_secret=CLIENT_SECRET,
         scopes=[
             "https://www.googleapis.com/auth/youtube.upload",
             "https://www.googleapis.com/auth/youtube.readonly",
@@ -92,605 +97,712 @@ def get_youtube_client():
 
 
 def load_history():
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+    if os.path.exists("history.json"):
+        with open("history.json", "r", encoding="utf-8") as f:
             return json.load(f)
     return {"videos": []}
 
 
 def save_history(data):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+    with open("history.json", "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
 def analyze_past_videos(yt, history):
-    recent = history.get("videos", [])[-5:]
-    video_ids = [v["video_id"] for v in recent if v.get("video_id")]
+    recent = history.get("videos", [])[-6:]
+    if not recent:
+        return "Channel bilkul naya hai. Aisa famous Indian topic chuno jiska naam aam viewers ne thoda-bahut pehle suna ho taaki curiosity se click karein."
+
+    video_ids = ",".join([v["video_id"] for v in recent if v.get("video_id")])
     if not video_ids:
-        return "Channel naya hai. Ek blockbuster high-curiosity topic chuno jo Indian audience ko 15 minute tak baandh kar rakhe."
+        return "Abhi koi published stats nahi hain."
 
     try:
-        res = yt.videos().list(part="snippet,statistics", id=",".join(video_ids)).execute()
-        stats = []
+        res = yt.videos().list(part="snippet,statistics", id=video_ids).execute()
+        report = []
         for item in res.get("items", []):
-            st = item.get("statistics", {})
-            stats.append({
+            stats = item.get("statistics", {})
+            report.append({
                 "title": item["snippet"]["title"],
-                "views": st.get("viewCount", 0),
-                "likes": st.get("likeCount", 0),
+                "views": stats.get("viewCount", 0),
+                "likes": stats.get("likeCount", 0),
             })
-        return json.dumps(stats, ensure_ascii=False)
+        return json.dumps(report, ensure_ascii=False)
     except Exception:
-        return "Stats unavailable, fresh viral storytelling topic chuno."
+        return "Stats fetch nahi ho paye; high-curiosity familiar topic chuno."
 
 
-# ================= 2. MULTI-CHAPTER 12-16 MIN SCRIPT ENGINE =================
-def generate_master_outline(past_report, past_topics):
+# --- STEP 1: MASTER 5-CHAPTER BLUEPRINT ---
+def plan_episode(past_report, past_topics, history):
+    pillar_idx = len(past_topics) % len(TOPIC_PILLARS)
+    today_pillar = TOPIC_PILLARS[pillar_idx]
+    planned_next = (history.get("next_topic_plan") or {}).get("topic", "")
+
     prompt = f"""
-    Tum ek elite Hindi YouTube documentary strategist ho (UnoZen / cinematic storytelling style).
-    Fixed Niche: {NICHE}
+    Tum India ke top high-retention faceless YouTube documentary director ho (UnoZen, AstroVOX, Vox Hindi style).
+    Aaj ka Content Pillar: {today_pillar}
+    Pichle videos ka report: {past_report}
+    Pehle ban chuke topics (INHE KABHI REPEAT MAT KARNA): {json.dumps(past_topics, ensure_ascii=False)}
+    Suggested upcoming topic (agar yeh pehle nahi bana aur zabardast hai toh ise use kar sakte ho): "{planned_next}"
 
-    Pichle videos ka report:
-    {past_report}
-
-    Ye topics pehle ban chuke hain (kabhi repeat mat karna):
-    {json.dumps(past_topics, ensure_ascii=False)}
-
-    Ek 13 se 16 minute lambi high-retention YouTube video ka 5-Chapter Blueprint banao:
-    - Chapter 1: The Hook & Paradox (viewer ko pehle 30 sec me shock/curiosity se pakad lo)
-    - Chapter 2: The Hidden Backstory / Real Incident
-    - Chapter 3: The Deep Core Secret / Turning Point
-    - Chapter 4: Modern Life Connection & Psychological Breakdown
-    - Chapter 5: Common Mistakes, Practical Takeaway & Memorable Ending
+    STRICT RULES:
+    1. Aisa topic chuno jiske baare mein Indian audience ko THODA-BAHUT pehle se pata ho, par uske andar ka asli gehra ya chaunkane wala sach na pata ho. Boring ya anjaan academic topic mat chunna.
+    2. 5-Chapter Documentary Blueprint banao jisme har chapter ke end mein agle chapter ka curiosity open-loop ho:
+       - Chapter 1: Shocking Story Hook + 3-Point Promise (pehle 30 sec mein viewer ko pakad lo)
+       - Chapter 2: Real Origin Story / Dramatic Incident (kahani aur dialogues ke saath)
+       - Chapter 3: The Core Mind-Blowing Secret / Philosophy (rozmarra ke relatable examples ke saath)
+       - Chapter 4: The Twist & 3 Common Misunderstandings (log kya galat samajhte hain)
+       - Chapter 5: Practical Real-Life Application (aaj ki zindagi mein kaise utaarein) + Comment Question
+    3. "visual_style": Bright, rich, well-lit golden-hour warm Indian graphic novel painterly art style (kabhi bhi dark/black/pitch-dark style mat likhna!).
 
     Sirf valid JSON return karo:
     {{
-      "strategy_note": "Yeh topic kyun chalega",
-      "topic": "Short unique topic name",
-      "title": "High-CTR YouTube Title (Hindi + English mix, under 72 chars)",
-      "short_title": "Viral 50-sec YouTube Short Title with #Shorts (under 75 chars)",
-      "description_intro": "2-3 compelling SEO paragraphs + ek comment engagement question",
-      "tags": ["indian philosophy", "hindi storytelling", "psychology", "history"],
-      "thumbnail_kit": {{
-        "line1": "2-3 words bold hook",
-        "line2": "2-3 words power punch",
-        "badge": "1-2 words tag",
-        "bg_prompt": "Ultra dramatic dark cinematic artwork for YouTube thumbnail, warm golden lighting, deep shadows, no text"
+      "analysis_note": "Yeh topic kyun high-CTR hai aur audience kyun poora video dekhegi (1-2 lines Hindi mein)",
+      "topic": "Short Famous Topic Name",
+      "title": "High-CTR Curiosity Hindi/Hinglish Title (under 65 chars)",
+      "description_intro": "3-4 line engaging Hindi description hook",
+      "tags": ["indian philosophy", "hindi documentary", "psychology hindi", "storytelling"],
+      "visual_style": "Vibrant well-lit Indian graphic novel illustration, warm sunlit golden-hour and rich turquoise palette, crisp painterly details, clear visible faces and environments, no text, no watermark",
+      "next_topic_plan": {{
+        "topic": "Agle din ke liye alag pillar ka zabardast famous topic",
+        "reason": "Agle din yeh topic kyun chalega (1 line Hindi mein)"
       }},
       "chapters": [
         {{
           "chapter_num": 1,
-          "chapter_title": "Short Punchy English/Hinglish Chapter Title (3-5 words)",
-          "focus": "Is chapter me kya story, twists aur deep points cover karne hain"
+          "title_hindi": "छोटा और दमदार हिंदी चैप्टर नाम (3-5 words)",
+          "title_en": "Short English label for YouTube timestamp",
+          "goal": "Is chapter mein kaunsi kahani, example, aur open-loop cover hoga"
         }}
       ]
     }}
     """
-    resp = client.models.generate_content(
-        model="gemini-3.1-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
-    )
-    return json.loads(resp.text)
+    blueprint = gemini_json(prompt)
+    if len(blueprint.get("chapters", [])) < 5:
+        raise RuntimeError("Blueprint mein 5 chapters nahi aaye.")
+    return blueprint
 
 
-def generate_chapter_scenes(outline, chapter, chapter_idx):
+# --- STEP 2: WRITE EACH CHAPTER SEPARATELY (14 Tight Scenes/Chapter = 70 Scenes = ~11-14 Min) ---
+def write_chapter_scenes(blueprint, chapter, prev_ending=""):
     prompt = f"""
-    Video Topic: {outline['topic']}
-    Title: {outline['title']}
-    Current Chapter ({chapter['chapter_num']}/5): {chapter['chapter_title']}
-    Chapter Focus: {chapter['focus']}
+    Tum Hindi ke best conversational storyteller ho. Ek dost ki tarah baat karo—koi boring lecture ya bhari-bharkam kitabi bhasha nahi!
+    Topic: {blueprint['topic']}
+    Chapter {chapter['chapter_num']}/5: {chapter['title_hindi']}
+    Chapter Goal: {chapter['goal']}
+    Visual Style Bible: {blueprint['visual_style']}
+    Pichle chapter ki aakhiri line: "{prev_ending}"
 
-    Is single chapter ke liye EXACTLY 9 detailed scenes likho taaki poori 5-chapter video 13 se 16 minute lambi bane.
-    Strict Rules:
-    1. Har scene ke "text" me 45 se 60 natural spoken Hindi words (Devanagari script me) hone chahiye.
-    2. Conversational storytelling tone rakho ("do doston ki baat" jaisa, bilkul bore ya textbook lecture nahi).
-    3. Chapter 1 ke Scene 1 me koi "Hello friends" nahi — seedha shocking sawaal ya kahani se start karo.
-    4. Har chapter ke aakhiri scene me agle chapter ke liye ek strong curiosity cliffhanger (open loop) chhodo.
-    5. Speakers sirf inme se chuno: "narrator", "sage", "character_m", "character_f".
-    6. Visual mix: 6 scenes "ai_image" (dark moody golden/crimson cinematic illustration prompt in English, safe & non-violent), 3 scenes "stock_video" (2-3 word Pexels query jaise "dark ocean storm", "burning candle temple", "silhouette night city").
-    7. Har chapter me 2-3 key scenes par "overlay_quote" do (max 5-6 punchy words in ALL CAPS English/Hinglish), baaki scenes me "" chhodo.
+    STRICT ANTI-BOREDOM RULES:
+    1. Is chapter ke liye exact **14 tej-raftar scenes** likho (har scene mein **20 se 28 Hindi words**).
+    2. Bolchaal ki natural Hindi-Urdu use karo, chhote punchy vakya aur natural pauses (`...`, `—`, `?`) daalo taaki voice insaan jaisi lage.
+    3. Har 4–5 scenes ke baad ek **Pattern Interrupt / Curiosity Re-Hook** daalo (jaise "लेकिन रुकिए...", "यहीं पर पूरा खेल पलट जाता है...", "ज़रा एक पल के लिए सोचो...").
+    4. Rozmarra ke relatable examples daalo (naya phone, raat ko overthinking, cinema hall ka parda, traffic ka gussa).
+    5. Har scene ke liye choose karo:
+       - "speaker": "narrator", "sage", "seeker", ya "female"
+       - "mood": "hook", "intense", "calm", ya "reflection"
+       - "overlay_type":
+         * "quote" -> jab koi zabardast dialogue ya shloka ho (chapter mein 3 scenes). "overlay_text" mein max 10 Hindi words.
+         * "keyword" -> jab koi bada concept aaye (chapter mein 2-3 scenes, jaise "साक्षी भाव", "अहंकार का जाल"). "overlay_text" mein 1-3 words.
+         * "none" -> baaki scenes mein clean full-screen visual ("overlay_text": "").
+    6. "image_prompt": Bright, clear, visually rich English scene description (well-lit warm sunlight, lamps, palaces, temples, expressive characters — NO dark/pitch-black shadows, NO blood/gore, NO text).
 
     Sirf valid JSON return karo:
     {{
       "scenes": [
         {{
           "speaker": "narrator",
-          "text": "45-60 words natural Hindi narration in Devanagari...",
-          "visual_type": "ai_image",
-          "visual_prompt": "Dark cinematic digital painting, moody golden rim lighting, atmospheric mist, 8k",
-          "overlay_quote": ""
+          "mood": "hook",
+          "overlay_type": "none",
+          "overlay_text": "",
+          "text": "सोचो... एक इंसान के पास दुनिया की हर दौलत है, फिर भी रात को उसे नींद नहीं आती। आखिर इसके पीछे असली कारण क्या है?",
+          "image_prompt": "Warm sunlit wide shot of a grand ancient Indian palace courtyard with a thoughtful king looking over golden pillars and blooming courtyard trees, rich vivid colors, clear details"
         }}
       ]
     }}
     """
-    for attempt in range(3):
-        try:
-            resp = client.models.generate_content(
-                model="gemini-3.1-flash-lite",
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
-            )
-            data = json.loads(resp.text)
-            if len(data.get("scenes", [])) >= 6:
-                return data["scenes"]
-        except Exception as e:
-            print(f"Chapter {chapter_idx + 1} retry {attempt + 1}: {e}")
-            time.sleep(6)
-    raise RuntimeError(f"Chapter {chapter_idx + 1} generate nahi ho paya.")
+    data = gemini_json(prompt)
+    return data.get("scenes", [])[:15]
 
 
-# ================= 3. MONETIZATION POLICY SAFETY AUDIT =================
-def monetization_safety_check(outline, all_chapters_scenes):
-    total_scenes = sum(len(ch) for ch in all_chapters_scenes)
-    total_words = sum(len(s["text"].split()) for ch in all_chapters_scenes for s in ch)
-    print(f"Script Stats -> Total Scenes: {total_scenes} | Total Words: {total_words} (~{total_words / 138:.1f} min)")
-
-    sample_text = " ".join([s["text"] for s in all_chapters_scenes[0][:3]])
+def write_short_script(blueprint):
     prompt = f"""
-    YouTube Partner Program (YPP) Monetization Auditor bano.
-    Check karo:
-    - Title: {outline['title']}
-    - Total Scenes: {total_scenes}, Total Words: {total_words}
-    - Opening Sample: {sample_text}
+    Topic "{blueprint['topic']}" ke sabse chaunkane wale 45-second YouTube Short ke liye **7 punchy vertical scenes** likho.
+    Har scene mein 14-20 Hindi words hon. Pehli line 2 second mein viewer ko rok le.
+    Visual Style (bright and clear): {blueprint['visual_style']}
 
-    Verify karo ki isme original storytelling value hai (repetitious spam nahi), aur koi hate speech, graphic violence, medical misinformation ya copyright violation trigger nahi hai.
-    JSON return karo: {{"safe": true, "score": 92, "reason": "ok"}}
+    Sirf valid JSON return karo:
+    {{
+      "short_title": "Catchy Hindi Short Title (under 55 chars)",
+      "scenes": [
+        {{
+          "speaker": "narrator",
+          "mood": "hook",
+          "overlay_type": "keyword",
+          "overlay_text": "चौंकाने वाला सच",
+          "text": "...",
+          "image_prompt": "Vertical 9:16 bright vivid golden-hour Indian graphic novel illustration..."
+        }}
+      ]
+    }}
     """
-    resp = client.models.generate_content(
-        model="gemini-3.1-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(response_mime_type="application/json"),
+    return gemini_json(prompt)
+
+
+# --- AUDIO ENGINE: WARM STUDIO PODCAST VOICE MASTERING ---
+async def create_studio_voice(text, speaker, mood, output_wav):
+    cfg = VOICE_PROFILES.get((speaker, mood)) or VOICE_PROFILES.get((speaker, "calm")) or VOICE_PROFILES[("narrator", "calm")]
+    raw_mp3 = output_wav + ".raw.mp3"
+
+    clean_text = re.sub(r"\s+", " ", text).strip()
+    comm = edge_tts.Communicate(clean_text, cfg["voice"], rate=cfg["rate"], pitch=cfg["pitch"])
+    await comm.save(raw_mp3)
+
+    # Studio mastering chain: trim dead edges + warm vocal body + crisp clarity + smooth dynamic leveling
+    af = (
+        "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB:areverse,"
+        "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB,areverse,"
+        "highpass=f=75,"
+        "equalizer=f=170:t=q:w=1.2:g=3.2,"
+        "equalizer=f=3000:t=q:w=1.5:g=2.0,"
+        "acompressor=threshold=-18dB:ratio=2.8:attack=15:release=140,"
+        "dynaudnorm=f=150:g=15:p=0.90"
     )
-    audit = json.loads(resp.text)
-    print("Monetization Safety Audit:", audit)
-    if not audit.get("safe") or audit.get("score", 0) < 80 or total_scenes < 30:
-        raise RuntimeError(f"Monetization check failed: {audit}")
+    subprocess.run([
+        "ffmpeg", "-y", "-i", raw_mp3,
+        "-af", af, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", output_wav
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if os.path.exists(raw_mp3):
+        os.remove(raw_mp3)
 
 
-# ================= 4. AUDIO, VISUALS & GRAPHICS =================
-async def generate_voice(text, speaker, out_mp3):
-    cfg = VOICES.get(speaker, VOICES["narrator"])
-    for attempt in range(3):
-        try:
-            comm = edge_tts.Communicate(text, cfg["voice"], rate=cfg["rate"], pitch=cfg["pitch"])
-            await comm.save(out_mp3)
-            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 1000:
-                return
-        except Exception:
-            await asyncio.sleep(3)
-    raise RuntimeError("Edge-TTS audio generate nahi ho paya.")
+def get_duration(file_path):
+    cmd = [
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", file_path
+    ]
+    return max(float(subprocess.check_output(cmd).decode().strip()), 1.5)
 
 
-def generate_fallback_dark_image(out_path, seed=1):
-    random.seed(seed)
-    img = Image.new("RGB", (1280, 720), (10, 12, 18))
-    draw = ImageDraw.Draw(img)
-    cx, cy = random.randint(420, 860), random.randint(240, 480)
-    for r in range(460, 40, -25):
-        c = max(12, min(72, int(72 - r / 7)))
-        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(c + 18, c + 7, c))
-    img.save(out_path, "JPEG", quality=90)
+def generate_cinematic_bgm(output_wav="bgm.wav", duration_sec=90):
+    """Generates a gentle, warm documentary ambient pad (100% copyright-free)."""
+    sr = 44100
+    t = np.linspace(0, duration_sec, int(sr * duration_sec), endpoint=False)
+    signal = np.zeros_like(t)
+
+    chord_freqs = [
+        [65.41, 98.00, 130.81, 155.56],
+        [58.27, 87.31, 116.54, 146.83],
+        [51.91, 77.78, 103.83, 130.81],
+        [49.00, 73.42, 98.00, 123.47],
+    ]
+    seg_len = duration_sec / len(chord_freqs)
+    for i, freqs in enumerate(chord_freqs):
+        center = (i + 0.5) * seg_len
+        env = np.exp(-0.5 * ((t - center) / (seg_len * 0.48)) ** 2)
+        for j, f in enumerate(freqs):
+            detune = 1.0 + (j - 1.5) * 0.0025
+            breath = 0.8 + 0.2 * np.sin(2 * np.pi * (0.06 + j * 0.015) * t + i)
+            signal += (0.22 / (j + 1)) * env * breath * np.sin(2 * np.pi * f * detune * t)
+
+    fade = int(sr * 3.0)
+    signal[:fade] *= np.linspace(0, 1, fade)
+    signal[-fade:] *= np.linspace(1, 0, fade)
+    signal = signal / (np.max(np.abs(signal)) + 1e-6) * 0.55
+
+    raw_wav = "bgm_raw.wav"
+    with wave.open(raw_wav, "w") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((signal * 32767).astype(np.int16).tobytes())
+
+    subprocess.run([
+        "ffmpeg", "-y", "-i", raw_wav,
+        "-af", "lowpass=f=380,aecho=0.8:0.88:70:0.32,aresample=44100",
+        "-ac", "2", "-c:a", "pcm_s16le", output_wav
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.path.exists(raw_wav):
+        os.remove(raw_wav)
 
 
-def fetch_pexels_photo(query, out_path):
-    if not PEXELS_API_KEY:
+def generate_sfx():
+    sr = 44100
+    # 1. Soft transition whoosh
+    dur = 0.38
+    t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+    noise = np.random.normal(0, 1, len(t))
+    filtered = np.convolve(noise, np.ones(35) / 35.0, mode="same")
+    env = np.sin(np.pi * (t / dur)) ** 2
+    sub = 0.28 * np.sin(2 * np.pi * (120 - 65 * (t / dur)) * t)
+    whoosh = (filtered * 0.65 + sub) * env
+    whoosh = whoosh / (np.max(np.abs(whoosh)) + 1e-6) * 0.35
+    stereo = np.column_stack((whoosh, whoosh)).ravel()
+    with wave.open("whoosh.wav", "w") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((stereo * 32767).astype(np.int16).tobytes())
+
+    # 2. Gentle singing bowl chime for chapter headers
+    dur_c = 2.2
+    tc = np.linspace(0, dur_c, int(sr * dur_c), endpoint=False)
+    chime = (
+        0.55 * np.sin(2 * np.pi * 216 * tc) * np.exp(-1.6 * tc) +
+        0.30 * np.sin(2 * np.pi * 432 * tc) * np.exp(-2.3 * tc) +
+        0.15 * np.sin(2 * np.pi * 648 * tc) * np.exp(-3.1 * tc)
+    )
+    attack = int(sr * 0.03)
+    chime[:attack] *= np.linspace(0, 1, attack)
+    chime = chime / (np.max(np.abs(chime)) + 1e-6) * 0.42
+    stereo_c = np.column_stack((chime, chime)).ravel()
+    with wave.open("chime.wav", "w") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((stereo_c * 32767).astype(np.int16).tobytes())
+
+
+# --- VISUAL ENGINE: BRIGHT, CLEAR ARTWORK + AUTO-BRIGHTNESS GUARD (NO BLACK SCREENS!) ---
+def validate_and_brighten_image(img_path, target_w, target_h):
+    """Validates image isn't corrupt or solid-black, and lifts dark images so visuals stay crisp & visible."""
+    im = Image.open(img_path).convert("RGB")
+    if im.size[0] < 320 or im.size[1] < 320:
         return False
-    try:
-        headers = {"Authorization": PEXELS_API_KEY}
-        r = requests.get(
-            f"https://api.pexels.com/v1/search?query={urllib.parse.quote(query)}&orientation=landscape&per_page=3",
-            headers=headers, timeout=20
-        )
-        photos = r.json().get("photos", [])
-        if photos:
-            link = random.choice(photos)["src"]["large2x"]
-            img_r = requests.get(link, timeout=30)
-            if img_r.status_code == 200 and len(img_r.content) > 15000:
-                with open(out_path, "wb") as f:
-                    f.write(img_r.content)
-                return True
-    except Exception:
-        pass
-    return False
+
+    arr = np.asarray(im.convert("L"), dtype=np.float32)
+    mean_lum = float(arr.mean())
+    std_lum = float(arr.std())
+
+    # Reject completely flat/black/broken images
+    if std_lum < 14.0 or mean_lum < 18.0:
+        return False
+
+    # Auto-brighten if AI generated a moody/dark frame so viewer always sees details clearly
+    if mean_lum < 95.0:
+        boost = min(115.0 / max(mean_lum, 30.0), 1.75)
+        im = ImageEnhance.Brightness(im).enhance(boost)
+
+    im = ImageEnhance.Contrast(im).enhance(1.08)
+    im = ImageEnhance.Color(im).enhance(1.12)
+    im = im.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    im.save(img_path, quality=94)
+    return True
 
 
-def fetch_ai_image(prompt, out_path, seed):
-    full_prompt = f"{prompt}, dark cinematic moody lighting, rich shadows, masterpiece digital painting, no text, no watermark"
-    encoded = urllib.parse.quote(full_prompt)
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=1280&height=720&seed={seed}&nologo=true&model=flux"
-    for attempt in range(3):
+def make_safe_fallback_image(output_path, prev_valid_img, width, height):
+    """Never produces a black screen: either re-crops the previous valid bright art or draws warm sunlit parchment."""
+    if prev_valid_img and os.path.exists(prev_valid_img):
         try:
-            r = requests.get(url, timeout=60)
-            if r.status_code == 200 and len(r.content) > 12000:
-                with open(out_path, "wb") as f:
-                    f.write(r.content)
-                return True
+            im = Image.open(prev_valid_img).convert("RGB")
+            w, h = im.size
+            # Slightly zoomed & flipped alternate framing so it feels like a reverse camera angle
+            crop_box = (int(w * 0.08), int(h * 0.06), int(w * 0.92), int(h * 0.94))
+            im = im.crop(crop_box).transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            im = im.resize((width, height), Image.Resampling.LANCZOS)
+            im.save(output_path, quality=93)
+            return
         except Exception:
             pass
-        time.sleep(3 * (attempt + 1))
 
-    # Layer 2 Fallback: Pexels HD photo
-    short_query = " ".join(prompt.split()[:3])
-    if fetch_pexels_photo(short_query, out_path):
-        return True
-    # Layer 3 Fallback: Dark ambient canvas (never crash)
-    generate_fallback_dark_image(out_path, seed=seed)
-    return False
-
-
-def fetch_pexels_video(query, out_path):
-    if not PEXELS_API_KEY:
-        return False
-    try:
-        headers = {"Authorization": PEXELS_API_KEY}
-        r = requests.get(
-            f"https://api.pexels.com/videos/search?query={urllib.parse.quote(query)}&orientation=landscape&per_page=4",
-            headers=headers, timeout=25
-        )
-        videos = r.json().get("videos", [])
-        if not videos:
-            return False
-        chosen = random.choice(videos)
-        files = sorted(chosen["video_files"], key=lambda x: x.get("width", 0))
-        link = next((f["link"] for f in files if f.get("width", 0) >= 1280), files[-1]["link"])
-        v = requests.get(link, timeout=60)
-        if v.status_code == 200 and len(v.content) > 50000:
-            with open(out_path, "wb") as f:
-                f.write(v.content)
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def create_quote_overlay(quote_text, out_png):
-    img = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
+    # Warm golden-amber sunlit gradient (never black!)
+    img = Image.new("RGB", (width, height), (54, 42, 32))
     draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle(
-        [(130, 535), (1150, 665)], radius=18,
-        fill=(8, 10, 16, 210), outline=(234, 179, 8, 235), width=3
+    for y in range(height):
+        ratio = y / max(height, 1)
+        r_c = int(165 - 85 * ratio)
+        g_c = int(120 - 60 * ratio)
+        b_c = int(68 - 25 * ratio)
+        draw.line([(0, y), (width, y)], fill=(r_c, g_c, b_c))
+    img.save(output_path, quality=93)
+
+
+def download_artwork(prompt, style_bible, output_path, seed, prev_valid_img=None, width=1280, height=720):
+    full_prompt = (
+        f"{prompt}. Style: {style_bible}, bright warm golden-hour lighting, vivid clear colors, "
+        "highly visible subjects and faces, cinematic illustration, no dark black background, no text, no watermark"
     )
-    font = load_font(34)
-    wrapped = textwrap.fill(quote_text.upper(), width=38)
-    draw.multiline_text((640, 600), wrapped, fill=(254, 240, 138, 255), font=font, anchor="mm", align="center")
-    img.save(out_png)
+    encoded = urllib.parse.quote(full_prompt)
+
+    attempts = [("flux", seed), ("flux", seed + 77), ("turbo", seed + 151)]
+    for model, s_val in attempts:
+        url = f"https://image.pollinations.ai/prompt/{encoded}?width={width}&height={height}&seed={s_val}&nologo=true&model={model}"
+        try:
+            r = requests.get(url, timeout=55)
+            if r.status_code == 200 and len(r.content) > 12000:
+                with open(output_path, "wb") as f:
+                    f.write(r.content)
+                if validate_and_brighten_image(output_path, width, height):
+                    return True
+        except Exception:
+            pass
+        time.sleep(3)
+
+    make_safe_fallback_image(output_path, prev_valid_img, width, height)
+    return False
 
 
-def create_chapter_card_video(chapter_num, chapter_title, out_mp4):
-    png_path = out_mp4.replace(".mp4", ".png")
-    img = Image.new("RGB", (1280, 720), (8, 9, 14))
-    draw = ImageDraw.Draw(img)
+def format_ass_time(sec):
+    sec = max(0.0, float(sec))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h}:{m:02d}:{s:05.2f}"
 
-    # Subtle golden border frame
-    draw.rectangle([(48, 48), (1232, 672)], outline=(202, 138, 4), width=3)
-    draw.rectangle([(60, 60), (1220, 660)], outline=(113, 63, 18), width=1)
 
-    font_small = load_font(30)
-    font_big = load_font(56)
+def sanitize_ass(text):
+    return (text or "").replace("{", "").replace("}", "").replace("\n", " ").strip()
 
-    draw.text((640, 275), f"CHAPTER 0{chapter_num}", fill=(250, 204, 21), font=font_small, anchor="mm")
-    draw.rectangle([(520, 310), (760, 314)], fill=(234, 179, 8))
 
-    wrapped = textwrap.fill(chapter_title.upper(), width=26)
-    draw.multiline_text((640, 405), wrapped, fill=(248, 250, 252), font=font_big, anchor="mm", align="center")
-    img.save(png_path)
+def write_ass_overlay(ass_path, overlay_type, overlay_text, duration, is_vertical=False):
+    clean = sanitize_ass(overlay_text)
+    if not clean or overlay_type == "none":
+        return None
 
-    dur = 3.0
+    res_x, res_y = (720, 1280) if is_vertical else (1280, 720)
+    end_t = format_ass_time(max(duration - 0.1, 0.5))
+
+    if overlay_type == "quote":
+        # Crisp warm-cream text inside a translucent dark-slate pill (perfect Devanagari matras)
+        font_size = 38 if not is_vertical else 40
+        alignment = 8 if is_vertical else 9
+        margin_v = 125 if is_vertical else 52
+        margin_lr = 50 if is_vertical else 56
+        style_line = (
+            f"Style: Quote,Noto Sans Devanagari,{font_size},&H00E8F6FF,&H000000FF,"
+            f"&H30141822,&H40000000,-1,0,0,0,100,100,0,0,3,16,0,{alignment},{margin_lr},{margin_lr},{margin_v},1"
+        )
+        dialogue = f"Dialogue: 0,0:00:00.12,{end_t},Quote,,0,0,0,,{{\\fad(200,200)}}{clean}"
+    elif overlay_type == "chapter":
+        font_size = 64 if not is_vertical else 56
+        style_line = (
+            f"Style: Chapter,Noto Sans Devanagari,{font_size},&H00A8ECFF,&H000000FF,"
+            f"&H00101218,&H80000000,-1,0,0,0,100,100,1.2,0,1,4,2,5,70,70,40,1"
+        )
+        dialogue = f"Dialogue: 0,0:00:00.15,{end_t},Chapter,,0,0,0,,{{\\fad(300,300)}}{clean}"
+    else:
+        # Bold glowing golden Hindi keyword at bottom center
+        font_size = 72 if not is_vertical else 66
+        margin_v = 165 if is_vertical else 78
+        style_line = (
+            f"Style: Keyword,Noto Sans Devanagari,{font_size},&H008CE6FF,&H000000FF,"
+            f"&H00101218,&H80000000,-1,0,0,0,100,100,0.8,0,1,4,3,2,60,60,{margin_v},1"
+        )
+        dialogue = f"Dialogue: 0,0:00:00.15,{end_t},Keyword,,0,0,0,,{{\\fad(220,220)}}{clean}"
+
+    ass_content = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {res_x}
+PlayResY: {res_y}
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+{style_line}
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+{dialogue}
+"""
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.write(ass_content)
+    return ass_path
+
+
+def render_chapter_card(chapter_num, chapter_title, bg_img_path, out_mp4):
+    """Renders a gorgeous softly-blurred artwork chapter header (NO black screen!)."""
+    dur = 2.2
+    fps = 24
+    card_bg = f"work/card_bg_{chapter_num}.jpg"
+
+    im = Image.open(bg_img_path).convert("RGB").resize((1280, 720), Image.Resampling.LANCZOS)
+    im = im.filter(ImageFilter.GaussianBlur(radius=14))
+    im = ImageEnhance.Brightness(im).enhance(0.55)
+    im.save(card_bg, quality=92)
+
+    ass_path = f"work/chap_{chapter_num}.ass"
+    label = f"अध्याय {chapter_num}\\N{chapter_title}"
+    write_ass_overlay(ass_path, "chapter", label, dur, is_vertical=False)
+
+    frames = int((dur + 1.0) * fps)
+    vf = (
+        f"scale=1600:900:force_original_aspect_ratio=increase,crop=1600:900,"
+        f"zoompan=z='min(zoom+0.001,1.12)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720:fps={fps},"
+        f"ass={ass_path}"
+    )
     cmd = [
-        "ffmpeg", "-y", "-loop", "1", "-i", png_path,
-        "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-        "-vf", "fade=t=in:st=0:d=0.45,fade=t=out:st=2.55:d=0.45,format=yuv420p",
-        "-t", f"{dur:.2f}", "-r", "25", "-video_track_timescale", "90000",
-        "-c:v", "libx264", "-profile:v", "high", "-level", "4.0", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-        out_mp4
+        "ffmpeg", "-y",
+        "-i", card_bg, "-i", "chime.wav",
+        "-vf", vf,
+        "-map", "0:v", "-map", "1:a",
+        "-t", f"{dur:.3f}",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        "-r", str(fps), "-video_track_timescale", "24000", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", out_mp4
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return dur
 
 
-# ================= 5. PRO FFMPEG CINEMATIC RENDERER =================
-def render_image_scene(img_path, aud_path, out_mp4, duration, motion_idx, quote_png=None):
-    frames = max(int(duration * 25), 25)
-    fade_out_start = max(0.0, duration - 0.35)
+def render_scene_clip(img_path, audio_path, ass_path, out_mp4, duration, scene_idx, is_vertical=False, is_first=False, is_last=False):
+    fps = 24
+    # Extra buffer frames prevent zoompan from ever ending early and causing a black frame
+    frames = max(int((duration + 1.5) * fps), 48)
+    out_w, out_h = (720, 1280) if is_vertical else (1280, 720)
+    scale_w, scale_h = (1080, 1920) if is_vertical else (1920, 1080)
 
-    mode = motion_idx % 4
-    if mode == 0:    # Smooth Zoom In
-        zp = f"z='1+0.12*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    elif mode == 1:  # Smooth Zoom Out
-        zp = f"z='1.12-0.12*on/{frames}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-    elif mode == 2:  # Slow Pan Left -> Right
-        zp = f"z='1.12':x='(iw-iw/zoom)*on/{frames}':y='ih/2-(ih/zoom/2)'"
-    else:            # Slow Pan Right -> Left
-        zp = f"z='1.12':x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)'"
-
-    base_vf = (
-        f"scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,"
-        f"zoompan={zp}:d={frames}:s=1280x720:fps=25,"
-        f"vignette=PI/5,eq=contrast=1.06:saturation=1.05:brightness=-0.02"
-    )
-
-    cmd = ["ffmpeg", "-y", "-i", img_path, "-i", aud_path]
-    if quote_png:
-        cmd += ["-i", quote_png]
-        fc = (
-            f"[0:v]{base_vf}[bg];"
-            f"[bg][2:v]overlay=0:0,"
-            f"fade=t=in:st=0:d=0.35,fade=t=out:st={fade_out_start:.2f}:d=0.35,format=yuv420p[vout]"
-        )
-        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]
+    motion_type = scene_idx % 4
+    if motion_type == 0:
+        zp = f"zoompan=z='min(zoom+0.0008,1.15)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={out_w}x{out_h}:fps={fps}"
+    elif motion_type == 1:
+        zp = f"zoompan=z='if(lte(zoom,1.0),1.15,max(1.001,zoom-0.0008))':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={out_w}x{out_h}:fps={fps}"
+    elif motion_type == 2:
+        zp = f"zoompan=z='1.12':d={frames}:x='(iw-iw/zoom)*(on/{frames})':y='ih/2-(ih/zoom/2)':s={out_w}x{out_h}:fps={fps}"
     else:
-        vf = f"{base_vf},fade=t=in:st=0:d=0.35,fade=t=out:st={fade_out_start:.2f}:d=0.35,format=yuv420p"
-        cmd += ["-vf", vf, "-map", "0:v", "-map", "1:a"]
+        zp = f"zoompan=z='1.12':d={frames}:x='(iw-iw/zoom)*(1-on/{frames})':y='ih/2-(ih/zoom/2)':s={out_w}x{out_h}:fps={fps}"
 
-    cmd += [
-        "-af", "apad",
-        "-t", f"{duration:.2f}", "-r", "25", "-video_track_timescale", "90000",
-        "-c:v", "libx264", "-profile:v", "high", "-level", "4.0", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-        out_mp4
+    vf_parts = [
+        f"scale={scale_w}:{scale_h}:force_original_aspect_ratio=increase",
+        f"crop={scale_w}:{scale_h}",
+        zp,
     ]
+    # Only fade at the very beginning & very end of the full video (NO mid-video black flashes!)
+    if is_first:
+        vf_parts.append("fade=t=in:st=0:d=0.4")
+    if is_last:
+        vf_parts.append(f"fade=t=out:st={max(duration - 0.5, 0.5):.2f}:d=0.5")
+    if ass_path and os.path.exists(ass_path):
+        vf_parts.append(f"ass={ass_path}")
+    vf = ",".join(vf_parts)
+
+    use_whoosh = (scene_idx > 1 and scene_idx % 4 == 0 and os.path.exists("whoosh.wav"))
+    if use_whoosh:
+        cmd = [
+            "ffmpeg", "-y", "-i", img_path, "-i", audio_path, "-i", "whoosh.wav",
+            "-vf", vf,
+            "-filter_complex", "[2:a]volume=0.20[sfx];[1:a][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]",
+            "-map", "0:v", "-map", "[aout]",
+            "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-r", str(fps), "-video_track_timescale", "24000", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", out_mp4
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y", "-i", img_path, "-i", audio_path,
+            "-vf", vf,
+            "-map", "0:v", "-map", "1:a",
+            "-t", f"{duration:.3f}",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+            "-r", str(fps), "-video_track_timescale", "24000", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", out_mp4
+        ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def render_video_scene(vid_path, aud_path, out_mp4, duration, quote_png=None):
-    fade_out_start = max(0.0, duration - 0.35)
-    base_vf = (
-        "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=25,"
-        "vignette=PI/4,eq=contrast=1.08:saturation=0.88:brightness=-0.05"
-    )
-
-    cmd = ["ffmpeg", "-y", "-stream_loop", "-1", "-i", vid_path, "-i", aud_path]
-    if quote_png:
-        cmd += ["-i", quote_png]
-        fc = (
-            f"[0:v]{base_vf}[bg];"
-            f"[bg][2:v]overlay=0:0,"
-            f"fade=t=in:st=0:d=0.35,fade=t=out:st={fade_out_start:.2f}:d=0.35,format=yuv420p[vout]"
-        )
-        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]
-    else:
-        vf = f"{base_vf},fade=t=in:st=0:d=0.35,fade=t=out:st={fade_out_start:.2f}:d=0.35,format=yuv420p"
-        cmd += ["-vf", vf, "-map", "0:v", "-map", "1:a"]
-
-    cmd += [
-        "-af", "apad",
-        "-t", f"{duration:.2f}", "-r", "25", "-video_track_timescale", "90000",
-        "-c:v", "libx264", "-profile:v", "high", "-level", "4.0", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-        out_mp4
-    ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def process_single_scene(task):
-    idx, scene, aud_path, dur = task
-    out_mp4 = f"work/scene_{idx:03d}.mp4"
-    quote_png = None
-
-    if scene.get("overlay_quote", "").strip():
-        quote_png = f"work/quote_{idx:03d}.png"
-        create_quote_overlay(scene["overlay_quote"].strip(), quote_png)
-
-    used_stock = False
-    if scene.get("visual_type") == "stock_video":
-        vid_path = f"work/stock_{idx:03d}.mp4"
-        if fetch_pexels_video(scene["visual_prompt"], vid_path):
-            render_video_scene(vid_path, aud_path, out_mp4, dur, quote_png)
-            used_stock = True
-
-    if not used_stock:
-        img_path = f"work/img_{idx:03d}.jpg"
-        fetch_ai_image(scene["visual_prompt"], img_path, seed=3000 + idx)
-        render_image_scene(img_path, aud_path, out_mp4, dur, idx, quote_png)
-
-    return out_mp4
-
-
-def merge_final_video(clip_files, final_mp4):
-    with open("concat_list.txt", "w", encoding="utf-8") as f:
+def merge_with_bgm(clip_files, final_output, bgm_path="bgm.wav"):
+    list_file = final_output + ".txt"
+    with open(list_file, "w") as f:
         for cf in clip_files:
-            f.write(f"file '{os.path.abspath(cf)}'\n")
+            if os.path.exists(cf) and os.path.getsize(cf) > 5000:
+                f.write(f"file '{cf}'\n")
 
-    raw_mp4 = "work/raw_merged.mp4"
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "concat_list.txt", "-c", "copy", raw_mp4],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-
-    # Studio Audio Loudness Normalization + Soft Ambient BGM
-    if os.path.exists(BGM_PATH):
-        subprocess.run([
-            "ffmpeg", "-y", "-i", raw_mp4, "-stream_loop", "-1", "-i", BGM_PATH,
-            "-filter_complex",
-            "[0:a]loudnorm=I=-16:TP=-1.5:LRA=11[voice];"
-            "[1:a]volume=0.08[bgm];"
-            "[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-            "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", final_mp4
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run([
-            "ffmpeg", "-y", "-i", raw_mp4,
-            "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", final_mp4
-        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-def build_vertical_short(hook_clips, out_short_mp4):
-    with open("short_concat.txt", "w", encoding="utf-8") as f:
-        for hc in hook_clips:
-            f.write(f"file '{os.path.abspath(hc)}'\n")
-
-    raw_short = "work/raw_short.mp4"
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "short_concat.txt", "-c", "copy", raw_short],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-
-    # Vertical 9:16 crop (1080x1920), max 55 sec
+    raw_video = final_output + ".raw.mp4"
     subprocess.run([
-        "ffmpeg", "-y", "-i", raw_short,
-        "-t", "55",
-        "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,format=yuv420p",
-        "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "128k", out_short_mp4
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", list_file, "-c", "copy", raw_video
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # normalize=0 keeps narration loud and punchy while BGM stays soft underneath
+    subprocess.run([
+        "ffmpeg", "-y", "-i", raw_video, "-stream_loop", "-1", "-i", bgm_path,
+        "-filter_complex", "[1:a]volume=0.11[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
+        "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", final_output
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-# ================= 6. YOUTUBE PRIVATE UPLOAD =================
-def upload_to_youtube(yt, video_path, title, description, tags):
+def format_timestamp(sec):
+    m = int(sec // 60)
+    s = int(sec % 60)
+    return f"{m:02d}:{s:02d}"
+
+
+def upload_to_youtube(yt, video_file, title, description, tags):
     body = {
         "snippet": {
             "title": title[:95],
-            "description": description[:4900],
-            "tags": tags[:15],
-            "categoryId": "27",  # Education
+            "description": description,
+            "tags": tags,
+            "categoryId": "27",
         },
         "status": {
-            "privacyStatus": "private",  # Thumbnail + 1-min check ke baad Public karo
+            "privacyStatus": "private",
             "selfDeclaredMadeForKids": False,
-            "containsSyntheticMedia": True,
         },
     }
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True)
+    media = MediaFileUpload(video_file, chunksize=-1, resumable=True)
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
     res = req.execute()
     return res["id"]
 
 
-# ================= MAIN PIPELINE =================
 async def main():
     os.makedirs("work", exist_ok=True)
-    os.makedirs("output", exist_ok=True)
+    print("0. Warm ambient BGM & SFX taiyaar ho rahe hain...")
+    generate_cinematic_bgm("bgm.wav", duration_sec=90)
+    generate_sfx()
 
     history = load_history()
     yt = get_youtube_client()
-
-    print("1. Pichle videos analyze ho rahe hain...")
     past_report = analyze_past_videos(yt, history)
     past_topics = [v["topic"] for v in history.get("videos", [])]
 
-    print("2. 5-Chapter 13-16 Min Master Blueprint ban raha hai...")
-    outline = generate_master_outline(past_report, past_topics)
-    print(f"Topic: {outline['topic']} | Title: {outline['title']}")
+    print("1. Master 5-Chapter Documentary Blueprint ban raha hai...")
+    blueprint = plan_episode(past_report, past_topics, history)
+    print(f"Chosen Topic: {blueprint['topic']}")
+    print(f"Title: {blueprint['title']}")
 
-    all_chapters_scenes = []
-    for c_idx, ch in enumerate(outline["chapters"]):
-        print(f"   -> Expanding Chapter {ch['chapter_num']}/5: {ch['chapter_title']}")
-        scenes = generate_chapter_scenes(outline, ch, c_idx)
-        all_chapters_scenes.append(scenes)
-        time.sleep(5)  # Gemini free tier rate-limit safe
-
-    print("3. Monetization Policy Audit chal raha hai...")
-    monetization_safety_check(outline, all_chapters_scenes)
-
-    # Save Thumbnail Studio Kit (HTML Studio ke liye)
-    tk = outline.get("thumbnail_kit", {})
-    fetch_ai_image(tk.get("bg_prompt", outline["topic"]), "output/thumbnail_bg.jpg", seed=9999)
-    with open("output/thumbnail_text.txt", "w", encoding="utf-8") as f:
-        f.write(
-            f"LONG TITLE: {outline['title']}\n"
-            f"SHORT TITLE: {outline.get('short_title', '')}\n"
-            f"LINE 1: {tk.get('line1', '')}\n"
-            f"LINE 2: {tk.get('line2', '')}\n"
-            f"BADGE: {tk.get('badge', '')}\n"
-        )
-
-    print("4. Multi-character voiceovers aur exact timestamps generate ho rahe hain...")
-    flat_tasks = []
-    timeline_structure = []  # Tracks chapter cards & scenes in exact order
-    srt_entries = []
-    chapter_timestamps = []
+    all_clips = []
+    timestamps_lines = []
     current_sec = 0.0
-    global_idx = 0
+    global_scene_idx = 0
+    prev_ending = ""
+    last_valid_img = None
 
-    for c_idx, (ch, scenes) in enumerate(zip(outline["chapters"], all_chapters_scenes)):
-        chapter_timestamps.append(f"{fmt_timestamp(current_sec)} {ch['chapter_title']}")
-        # Chapter 1 seedha hook se start hoga; Chapter 2-5 se pehle 3s documentary card aayega
-        if c_idx > 0:
-            card_mp4 = f"work/chapter_card_{c_idx + 1}.mp4"
-            card_dur = create_chapter_card_video(ch["chapter_num"], ch["chapter_title"], card_mp4)
-            timeline_structure.append(("card", card_mp4))
+    total_chapters = len(blueprint["chapters"])
+    for c_idx, chap in enumerate(blueprint["chapters"]):
+        c_num = chap["chapter_num"]
+        print(f"\n--- Chapter {c_num}/{total_chapters}: {chap['title_hindi']} ---")
+        timestamps_lines.append(f"{format_timestamp(current_sec)} {chap['title_en']} ({chap['title_hindi']})")
+
+        scenes = write_chapter_scenes(blueprint, chap, prev_ending=prev_ending)
+        if not scenes:
+            continue
+
+        # Pre-download first image of chapter so Chapter 2-5 title cards use bright blurred art instead of black!
+        first_chap_img = f"work/chap_first_{c_num}.jpg"
+        ok_first = download_artwork(
+            scenes[0]["image_prompt"], blueprint["visual_style"], first_chap_img,
+            seed=4000 + c_num * 97, prev_valid_img=last_valid_img, width=1280, height=720
+        )
+        if ok_first:
+            last_valid_img = first_chap_img
+
+        if c_num > 1:
+            card_mp4 = f"work/card_{c_num}.mp4"
+            card_dur = render_chapter_card(c_num, chap["title_hindi"], first_chap_img, card_mp4)
+            all_clips.append(card_mp4)
             current_sec += card_dur
 
-        for scene in scenes:
-            aud_path = f"work/aud_{global_idx:03d}.mp3"
-            await generate_voice(scene["text"], scene["speaker"], aud_path)
-            dur = get_audio_duration(aud_path) + 0.35
+        for s_pos, s in enumerate(scenes):
+            global_scene_idx += 1
+            is_first_overall = (global_scene_idx == 1)
+            is_last_overall = (c_idx == total_chapters - 1 and s_pos == len(scenes) - 1)
+            print(f"  Scene {global_scene_idx}: [{s.get('mood','calm')}] {s.get('overlay_type','none')}")
 
-            srt_entries.append(
-                f"{global_idx + 1}\n"
-                f"{fmt_srt_time(current_sec)} --> {fmt_srt_time(current_sec + dur - 0.1)}\n"
-                f"{scene['text']}\n"
+            aud = f"work/aud_{global_scene_idx}.wav"
+            img = f"work/img_{global_scene_idx}.jpg"
+            ass = f"work/sub_{global_scene_idx}.ass"
+            vid = f"work/vid_{global_scene_idx}.mp4"
+
+            await create_studio_voice(s["text"], s.get("speaker", "narrator"), s.get("mood", "calm"), aud)
+            dur = get_duration(aud)
+
+            if s_pos == 0 and os.path.exists(first_chap_img):
+                img = first_chap_img
+            else:
+                ok = download_artwork(
+                    s["image_prompt"], blueprint["visual_style"], img,
+                    seed=5000 + global_scene_idx * 13, prev_valid_img=last_valid_img, width=1280, height=720
+                )
+                if ok:
+                    last_valid_img = img
+
+            ass_file = write_ass_overlay(
+                ass, s.get("overlay_type", "none"), s.get("overlay_text", ""), dur, is_vertical=False
             )
-            flat_tasks.append((global_idx, scene, aud_path, dur))
-            timeline_structure.append(("scene", global_idx))
+            render_scene_clip(
+                img, aud, ass_file, vid, dur, global_scene_idx,
+                is_vertical=False, is_first=is_first_overall, is_last=is_last_overall
+            )
+
+            all_clips.append(vid)
             current_sec += dur
-            global_idx += 1
+            prev_ending = s["text"]
+            time.sleep(0.8)
 
-    print(f"Estimated Final Video Duration: {current_sec / 60:.2f} minutes!")
+    print("\n2. Final Documentary merge ho rahi hai...")
+    long_mp4 = "long_final.mp4"
+    merge_with_bgm(all_clips, long_mp4, bgm_path="bgm.wav")
 
-    # Save exact SRT subtitle file
-    with open("output/captions.srt", "w", encoding="utf-8") as f:
-        f.write("\n".join(srt_entries))
-
-    print(f"5. {len(flat_tasks)} scenes parallel render ho rahe hain (2 FFmpeg workers)...")
-    rendered_map = {}
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        for task, mp4_path in zip(flat_tasks, pool.map(process_single_scene, flat_tasks)):
-            rendered_map[task[0]] = mp4_path
-
-    final_sequence = []
-    hook_clips = []
-    hook_dur = 0.0
-    for kind, val in timeline_structure:
-        if kind == "card":
-            final_sequence.append(val)
-        else:
-            mp4 = rendered_map[val]
-            final_sequence.append(mp4)
-            if hook_dur < 48.0 and len(hook_clips) < 3:
-                hook_clips.append(mp4)
-                hook_dur += flat_tasks[val][3]
-
-    print("6. Final 12-16 Min HD Video merge aur studio audio normalize ho raha hai...")
-    final_mp4 = "output/final_long_video.mp4"
-    merge_final_video(final_sequence, final_mp4)
-
-    # Full SEO Description with auto-generated exact Chapter Timestamps
     full_description = (
-        f"{outline['description_intro']}\n\n"
-        f"Timestamps:\n" + "\n".join(chapter_timestamps) + "\n\n"
-        f"Note: Visuals are AI-assisted cinematic illustrations created for educational storytelling."
+        f"{blueprint['description_intro']}\n\n"
+        f"Timestamps:\n" + "\n".join(timestamps_lines) + "\n\n"
+        f"#HindiDocumentary #IndianPhilosophy #PsychologyHindi #Storytelling"
     )
 
-    print("7. Long Video YouTube par Private upload ho raha hai...")
-    video_id = upload_to_youtube(yt, final_mp4, outline["title"], full_description, outline.get("tags", []))
-    print(f"DONE! Long Video Uploaded (Private). Video ID: {video_id}")
+    print("3. Long Video YouTube par Private upload ho raha hai...")
+    video_id = upload_to_youtube(
+        yt, long_mp4, blueprint["title"], full_description, blueprint.get("tags", [])
+    )
+    print(f"Long Video Uploaded! ID: {video_id}")
 
+    # Build matching high-retention 9:16 Short
     short_id = None
-    if UPLOAD_SHORT_TOO and hook_clips:
-        print("8. Matching 9:16 Vertical YouTube Short ban kar upload ho raha hai...")
-        short_mp4 = "output/daily_short.mp4"
-        build_vertical_short(hook_clips, short_mp4)
-        short_title = outline.get("short_title") or f"{outline['topic']} #Shorts"
-        if "#Shorts" not in short_title:
-            short_title = f"{short_title[:85]} #Shorts"
-        short_desc = f"Full 15-minute video channel par dekhein!\n\n#{outline['topic'].replace(' ', '')} #Shorts #HindiStory"
-        short_id = upload_to_youtube(yt, short_mp4, short_title, short_desc, outline.get("tags", []) + ["Shorts"])
-        print(f"DONE! Matching Short Uploaded (Private). Short ID: {short_id}")
+    try:
+        print("4. Matching 9:16 Short ban kar upload ho raha hai...")
+        short_data = write_short_script(blueprint)
+        short_clips = []
+        last_short_img = None
+        short_scenes = short_data.get("scenes", [])[:7]
+        for idx, s in enumerate(short_scenes):
+            aud = f"work/s_aud_{idx}.wav"
+            img = f"work/s_img_{idx}.jpg"
+            ass = f"work/s_sub_{idx}.ass"
+            vid = f"work/s_vid_{idx}.mp4"
 
+            await create_studio_voice(s["text"], s.get("speaker", "narrator"), s.get("mood", "hook"), aud)
+            dur = get_duration(aud)
+            ok = download_artwork(
+                s["image_prompt"], blueprint["visual_style"], img,
+                seed=9000 + idx * 17, prev_valid_img=last_short_img, width=720, height=1280
+            )
+            if ok:
+                last_short_img = img
+            ass_file = write_ass_overlay(
+                ass, s.get("overlay_type", "keyword"), s.get("overlay_text", ""), dur, is_vertical=True
+            )
+            render_scene_clip(
+                img, aud, ass_file, vid, dur, idx + 1,
+                is_vertical=True, is_first=(idx == 0), is_last=(idx == len(short_scenes) - 1)
+            )
+            short_clips.append(vid)
+            time.sleep(0.8)
+
+        if short_clips:
+            short_mp4 = "short_final.mp4"
+            merge_with_bgm(short_clips, short_mp4, bgm_path="bgm.wav")
+            short_title = f"{short_data.get('short_title', blueprint['topic'])} #Shorts"
+            short_desc = f"{blueprint['description_intro']}\n\nFull Video: https://youtu.be/{video_id}\n#Shorts #HindiStory"
+            short_id = upload_to_youtube(yt, short_mp4, short_title, short_desc, blueprint.get("tags", []))
+            print(f"Short Uploaded! ID: {short_id}")
+    except Exception as e:
+        print(f"Short skip hua (Long video safe hai): {e}")
+
+    ist_time = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p IST")
+    history["niche"] = NICHE
+    history["next_topic_plan"] = blueprint.get("next_topic_plan", {})
     history["videos"].append({
-        "topic": outline["topic"],
-        "title": outline["title"],
+        "topic": blueprint["topic"],
+        "title": blueprint["title"],
         "video_id": video_id,
         "short_id": short_id,
-        "duration_min": round(current_sec / 60, 2),
-        "strategy_note": outline.get("strategy_note", ""),
+        "analysis_note": blueprint["analysis_note"],
+        "created_at": ist_time,
     })
     save_history(history)
+    print("All Done! Dashboard aur History update ho gayi.")
 
 
 if __name__ == "__main__":
