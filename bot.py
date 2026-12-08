@@ -49,6 +49,13 @@ VOICE_PROFILES = {
 }
 
 
+def run_ffmpeg(cmd):
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print("FFmpeg Error Output:\n", (res.stderr or "")[-800:])
+        raise subprocess.CalledProcessError(res.returncode, cmd)
+
+
 def safe_json_parse(raw_text):
     text = (raw_text or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
@@ -258,20 +265,32 @@ async def create_studio_voice(text, speaker, mood, output_wav):
     comm = edge_tts.Communicate(clean_text, cfg["voice"], rate=cfg["rate"], pitch=cfg["pitch"])
     await comm.save(raw_mp3)
 
-    # Studio mastering chain: trim dead edges + warm vocal body + crisp clarity + smooth dynamic leveling
+    # Studio mastering chain (fixed comma before areverse + linear threshold 0.125 for acompressor)
     af = (
-        "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB:areverse,"
-        "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB,areverse,"
+        "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB,"
+        "areverse,"
+        "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-45dB,"
+        "areverse,"
         "highpass=f=75,"
         "equalizer=f=170:t=q:w=1.2:g=3.2,"
         "equalizer=f=3000:t=q:w=1.5:g=2.0,"
-        "acompressor=threshold=-18dB:ratio=2.8:attack=15:release=140,"
+        "acompressor=threshold=0.125:ratio=2.8:attack=15:release=140,"
         "dynaudnorm=f=150:g=15:p=0.90"
     )
-    subprocess.run([
-        "ffmpeg", "-y", "-i", raw_mp3,
-        "-af", af, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", output_wav
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        run_ffmpeg([
+            "ffmpeg", "-y", "-i", raw_mp3,
+            "-af", af, "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", output_wav
+        ])
+        if not os.path.exists(output_wav) or os.path.getsize(output_wav) < 4000:
+            raise RuntimeError("Empty mastered audio")
+    except Exception:
+        # Safe fallback mastering so run never breaks on an unusual clip
+        run_ffmpeg([
+            "ffmpeg", "-y", "-i", raw_mp3,
+            "-af", "highpass=f=75,dynaudnorm=f=150:g=15:p=0.90",
+            "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", output_wav
+        ])
 
     if os.path.exists(raw_mp3):
         os.remove(raw_mp3)
@@ -318,11 +337,11 @@ def generate_cinematic_bgm(output_wav="bgm.wav", duration_sec=90):
         wf.setframerate(sr)
         wf.writeframes((signal * 32767).astype(np.int16).tobytes())
 
-    subprocess.run([
+    run_ffmpeg([
         "ffmpeg", "-y", "-i", raw_wav,
         "-af", "lowpass=f=380,aecho=0.8:0.88:70:0.32,aresample=44100",
         "-ac", "2", "-c:a", "pcm_s16le", output_wav
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ])
     if os.path.exists(raw_wav):
         os.remove(raw_wav)
 
@@ -375,11 +394,9 @@ def validate_and_brighten_image(img_path, target_w, target_h):
     mean_lum = float(arr.mean())
     std_lum = float(arr.std())
 
-    # Reject completely flat/black/broken images
     if std_lum < 14.0 or mean_lum < 18.0:
         return False
 
-    # Auto-brighten if AI generated a moody/dark frame so viewer always sees details clearly
     if mean_lum < 95.0:
         boost = min(115.0 / max(mean_lum, 30.0), 1.75)
         im = ImageEnhance.Brightness(im).enhance(boost)
@@ -392,12 +409,11 @@ def validate_and_brighten_image(img_path, target_w, target_h):
 
 
 def make_safe_fallback_image(output_path, prev_valid_img, width, height):
-    """Never produces a black screen: either re-crops the previous valid bright art or draws warm sunlit parchment."""
+    """Never produces a black screen: either re-crops previous valid bright art or draws warm sunlit parchment."""
     if prev_valid_img and os.path.exists(prev_valid_img):
         try:
             im = Image.open(prev_valid_img).convert("RGB")
             w, h = im.size
-            # Slightly zoomed & flipped alternate framing so it feels like a reverse camera angle
             crop_box = (int(w * 0.08), int(h * 0.06), int(w * 0.92), int(h * 0.94))
             im = im.crop(crop_box).transpose(Image.Transpose.FLIP_LEFT_RIGHT)
             im = im.resize((width, height), Image.Resampling.LANCZOS)
@@ -406,7 +422,6 @@ def make_safe_fallback_image(output_path, prev_valid_img, width, height):
         except Exception:
             pass
 
-    # Warm golden-amber sunlit gradient (never black!)
     img = Image.new("RGB", (width, height), (54, 42, 32))
     draw = ImageDraw.Draw(img)
     for y in range(height):
@@ -464,7 +479,6 @@ def write_ass_overlay(ass_path, overlay_type, overlay_text, duration, is_vertica
     end_t = format_ass_time(max(duration - 0.1, 0.5))
 
     if overlay_type == "quote":
-        # Crisp warm-cream text inside a translucent dark-slate pill (perfect Devanagari matras)
         font_size = 38 if not is_vertical else 40
         alignment = 8 if is_vertical else 9
         margin_v = 125 if is_vertical else 52
@@ -482,7 +496,6 @@ def write_ass_overlay(ass_path, overlay_type, overlay_text, duration, is_vertica
         )
         dialogue = f"Dialogue: 0,0:00:00.15,{end_t},Chapter,,0,0,0,,{{\\fad(300,300)}}{clean}"
     else:
-        # Bold glowing golden Hindi keyword at bottom center
         font_size = 72 if not is_vertical else 66
         margin_v = 165 if is_vertical else 78
         style_line = (
@@ -511,7 +524,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def render_chapter_card(chapter_num, chapter_title, bg_img_path, out_mp4):
-    """Renders a gorgeous softly-blurred artwork chapter header (NO black screen!)."""
+    """Renders a softly-blurred artwork chapter header (NO black screen)."""
     dur = 2.2
     fps = 24
     card_bg = f"work/card_bg_{chapter_num}.jpg"
@@ -541,13 +554,12 @@ def render_chapter_card(chapter_num, chapter_title, bg_img_path, out_mp4):
         "-r", str(fps), "-video_track_timescale", "24000", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", out_mp4
     ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run_ffmpeg(cmd)
     return dur
 
 
 def render_scene_clip(img_path, audio_path, ass_path, out_mp4, duration, scene_idx, is_vertical=False, is_first=False, is_last=False):
     fps = 24
-    # Extra buffer frames prevent zoompan from ever ending early and causing a black frame
     frames = max(int((duration + 1.5) * fps), 48)
     out_w, out_h = (720, 1280) if is_vertical else (1280, 720)
     scale_w, scale_h = (1080, 1920) if is_vertical else (1920, 1080)
@@ -567,7 +579,6 @@ def render_scene_clip(img_path, audio_path, ass_path, out_mp4, duration, scene_i
         f"crop={scale_w}:{scale_h}",
         zp,
     ]
-    # Only fade at the very beginning & very end of the full video (NO mid-video black flashes!)
     if is_first:
         vf_parts.append("fade=t=in:st=0:d=0.4")
     if is_last:
@@ -578,11 +589,15 @@ def render_scene_clip(img_path, audio_path, ass_path, out_mp4, duration, scene_i
 
     use_whoosh = (scene_idx > 1 and scene_idx % 4 == 0 and os.path.exists("whoosh.wav"))
     if use_whoosh:
+        fc = (
+            f"[0:v]{vf}[vout];"
+            f"[2:a]volume=0.20[sfx];"
+            f"[1:a][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]"
+        )
         cmd = [
             "ffmpeg", "-y", "-i", img_path, "-i", audio_path, "-i", "whoosh.wav",
-            "-vf", vf,
-            "-filter_complex", "[2:a]volume=0.20[sfx];[1:a][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]",
-            "-map", "0:v", "-map", "[aout]",
+            "-filter_complex", fc,
+            "-map", "[vout]", "-map", "[aout]",
             "-t", f"{duration:.3f}",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             "-r", str(fps), "-video_track_timescale", "24000", "-pix_fmt", "yuv420p",
@@ -598,7 +613,7 @@ def render_scene_clip(img_path, audio_path, ass_path, out_mp4, duration, scene_i
             "-r", str(fps), "-video_track_timescale", "24000", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", out_mp4
         ]
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run_ffmpeg(cmd)
 
 
 def merge_with_bgm(clip_files, final_output, bgm_path="bgm.wav"):
@@ -609,17 +624,16 @@ def merge_with_bgm(clip_files, final_output, bgm_path="bgm.wav"):
                 f.write(f"file '{cf}'\n")
 
     raw_video = final_output + ".raw.mp4"
-    subprocess.run([
+    run_ffmpeg([
         "ffmpeg", "-y", "-f", "concat", "-safe", "0",
         "-i", list_file, "-c", "copy", raw_video
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ])
 
-    # normalize=0 keeps narration loud and punchy while BGM stays soft underneath
-    subprocess.run([
+    run_ffmpeg([
         "ffmpeg", "-y", "-i", raw_video, "-stream_loop", "-1", "-i", bgm_path,
         "-filter_complex", "[1:a]volume=0.11[bgm];[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]",
         "-map", "0:v", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k", final_output
-    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ])
 
 
 def format_timestamp(sec):
@@ -680,7 +694,6 @@ async def main():
         if not scenes:
             continue
 
-        # Pre-download first image of chapter so Chapter 2-5 title cards use bright blurred art instead of black!
         first_chap_img = f"work/chap_first_{c_num}.jpg"
         ok_first = download_artwork(
             scenes[0]["image_prompt"], blueprint["visual_style"], first_chap_img,
