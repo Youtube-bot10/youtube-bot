@@ -34,6 +34,7 @@ TOPIC_PILLARS = [
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+AVAILABLE_MODELS = []
 
 VOICE_PROFILES = {
     ("narrator", "hook"):       {"voice": "hi-IN-MadhurNeural", "rate": "+7%", "pitch": "+1Hz"},
@@ -56,6 +57,57 @@ def run_ffmpeg(cmd):
         raise subprocess.CalledProcessError(res.returncode, cmd)
 
 
+def discover_working_models():
+    """Dynamically discovers all text models available on this API key so 404 never happens."""
+    preferred_order = [
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+        "gemma-3-27b-it",
+        "gemma-3-12b-it",
+        "gemini-3.1-pro",
+        "gemini-2.5-pro",
+    ]
+    blocked_words = (
+        "embedding", "imagen", "veo", "tts", "audio", "live",
+        "aqa", "robotics", "computer-use", "lyria", "bisheng"
+    )
+    discovered = []
+    try:
+        for m in client.models.list():
+            raw_name = getattr(m, "name", "") or ""
+            short_name = raw_name.replace("models/", "").strip()
+            if not short_name:
+                continue
+            low = short_name.lower()
+            if not ("gemini" in low or "gemma" in low):
+                continue
+            if any(b in low for b in blocked_words):
+                continue
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if actions and "generateContent" not in actions:
+                continue
+            discovered.append(short_name)
+    except Exception as e:
+        print(f"Model list warning: {e}")
+
+    if not discovered:
+        return preferred_order
+
+    def rank(name):
+        low = name.lower()
+        for idx, pref in enumerate(preferred_order):
+            if low == pref or low.startswith(pref):
+                return idx
+        return 100
+
+    unique_sorted = sorted(set(discovered), key=rank)
+    print("Available AI Models on Key:", unique_sorted[:8])
+    return unique_sorted
+
+
 def safe_json_parse(raw_text):
     text = (raw_text or "").strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
@@ -64,36 +116,44 @@ def safe_json_parse(raw_text):
     end = text.rfind("}")
     if start != -1 and end != -1:
         text = text[start:end + 1]
-    # Fix trailing commas before } or ]
     text = re.sub(r",\s*([}\]])", r"\1", text)
     return json.loads(text)
 
 
 def gemini_json(prompt):
-    models = ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-3-flash-preview"]
-    wait_times = [10, 25, 45, 60]
+    global AVAILABLE_MODELS
+    if not AVAILABLE_MODELS:
+        AVAILABLE_MODELS = discover_working_models()
+
     last_err = None
-    for model_name in models:
-        for attempt in range(4):
+    for model_name in AVAILABLE_MODELS:
+        is_gemma = "gemma" in model_name.lower()
+        cfg = {"temperature": 0.75} if is_gemma else {"response_mime_type": "application/json", "temperature": 0.75}
+
+        for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
-                    config={
-                        "response_mime_type": "application/json",
-                        "temperature": 0.75,
-                    },
+                    config=cfg,
                 )
                 raw = response.text or ""
                 if not raw.strip():
-                    raise ValueError("Empty response from Gemini")
+                    raise ValueError("Empty response")
                 return safe_json_parse(raw)
             except Exception as e:
                 last_err = e
-                wait_s = wait_times[min(attempt, len(wait_times) - 1)]
-                print(f"Gemini ({model_name}, try {attempt+1}/4) error: {type(e).__name__}: {str(e)[:180]} -> waiting {wait_s}s...")
-                time.sleep(wait_s)
-    raise RuntimeError(f"Saare Gemini models fail ho gaye: {last_err}")
+                err_str = str(e)
+                print(f"Model [{model_name}] try {attempt+1} failed: {err_str[:160]}")
+
+                # Immediately switch model if 404 or Daily Quota exhausted (0s waste!)
+                if any(k in err_str for k in ("404", "NOT_FOUND", "PerDay", "Daily", "not supported", "INVALID_ARGUMENT")):
+                    break
+
+                # Short wait for temporary per-minute rate limit
+                time.sleep(15)
+
+    raise RuntimeError(f"Saare available AI models ki aaj ki free limit poori ho gayi hai: {last_err}")
 
 
 def get_youtube_client():
@@ -148,8 +208,8 @@ def analyze_past_videos(yt, history):
         return "Stats fetch nahi ho paye; high-curiosity familiar topic chuno."
 
 
-# --- STEP 1: MASTER 5-CHAPTER BLUEPRINT ---
-def plan_episode(past_report, past_topics, history):
+# --- CALL 1 OF 3: MASTER BLUEPRINT + CHAPTERS 1 & 2 (24 SCENES) ---
+def generate_part1_blueprint_and_chapters(past_report, past_topics, history):
     pillar_idx = len(past_topics) % len(TOPIC_PILLARS)
     today_pillar = TOPIC_PILLARS[pillar_idx]
     planned_next = (history.get("next_topic_plan") or {}).get("topic", "")
@@ -161,97 +221,123 @@ def plan_episode(past_report, past_topics, history):
     Pehle ban chuke topics (INHE KABHI REPEAT MAT KARNA): {json.dumps(past_topics, ensure_ascii=False)}
     Suggested upcoming topic (agar yeh pehle nahi bana aur zabardast hai toh ise use kar sakte ho): "{planned_next}"
 
-    STRICT RULES:
-    1. Aisa topic chuno jiske baare mein Indian audience ko THODA-BAHUT pehle se pata ho, par uske andar ka asli gehra ya chaunkane wala sach na pata ho. Boring ya anjaan academic topic mat chunna.
-    2. 5-Chapter Documentary Blueprint banao jisme har chapter ke end mein agle chapter ka curiosity open-loop ho:
-       - Chapter 1: Shocking Story Hook + 3-Point Promise (pehle 30 sec mein viewer ko pakad lo)
-       - Chapter 2: Real Origin Story / Dramatic Incident (kahani aur dialogues ke saath)
-       - Chapter 3: The Core Mind-Blowing Secret / Philosophy (rozmarra ke relatable examples ke saath)
-       - Chapter 4: The Twist & 3 Common Misunderstandings (log kya galat samajhte hain)
-       - Chapter 5: Practical Real-Life Application (aaj ki zindagi mein kaise utaarein) + Comment Question
-    3. "visual_style": Bright, rich, well-lit golden-hour warm Indian graphic novel painterly art style (kabhi bhi dark/black/pitch-dark style mat likhna!).
+    TASK (PART 1):
+    1. Aisa famous Indian topic chuno jiske baare mein viewers ne THODA-BAHUT pehle se suna ho, par uske andar ka asli gehra sach na pata ho.
+    2. 5-Chapter Documentary Blueprint banao (Chapter 1: Shocking Hook + 3-Point Promise, Chapter 2: Dramatic Origin Story, Chapter 3: Deep Core Philosophy/Secret, Chapter 4: The Twist & 3 Misunderstandings, Chapter 5: Real-Life Practice + Comment Question).
+    3. Saath hi **Chapter 1 ke 12 scenes** aur **Chapter 2 ke 12 scenes** (total 24 scenes) likho.
+    4. Har scene mein **22 se 30 Hindi words** hon. Natural dostana Hindi-Urdu bolchaal use karo, chhote punchy vakya aur pauses (`...`, `—`, `?`) daalo. Har 4 scenes par ek curiosity re-hook daalo.
+    5. JSON ke andar double quotes (`"`) ka use mat karna, single quotes (`'`) use karna.
+    6. Har scene mein:
+       - "speaker": "narrator", "sage", "seeker", ya "female"
+       - "mood": "hook", "intense", "calm", ya "reflection"
+       - "overlay_type": "quote" (max 10 Hindi words), "keyword" (1-3 Hindi words), ya "none" ("")
+       - "image_prompt": Bright, well-lit warm golden-hour Indian graphic novel illustration in English (NO dark/black shadows, NO gore, NO text).
 
     Sirf valid JSON return karo:
     {{
-      "analysis_note": "Yeh topic kyun high-CTR hai aur audience kyun poora video dekhegi (1-2 lines Hindi mein)",
+      "analysis_note": "Yeh topic kyun high-CTR hai (1-2 lines Hindi mein)",
       "topic": "Short Famous Topic Name",
       "title": "High-CTR Curiosity Hindi/Hinglish Title (under 65 chars)",
       "description_intro": "3-4 line engaging Hindi description hook",
       "tags": ["indian philosophy", "hindi documentary", "psychology hindi", "storytelling"],
-      "visual_style": "Vibrant well-lit Indian graphic novel illustration, warm sunlit golden-hour and rich turquoise palette, crisp painterly details, clear visible faces and environments, no text, no watermark",
+      "visual_style": "Vibrant well-lit Indian graphic novel illustration, warm sunlit golden-hour and rich turquoise palette, crisp painterly details, clear visible faces, no text, no watermark",
       "next_topic_plan": {{
         "topic": "Agle din ke liye alag pillar ka zabardast famous topic",
         "reason": "Agle din yeh topic kyun chalega (1 line Hindi mein)"
       }},
       "chapters": [
-        {{
-          "chapter_num": 1,
-          "title_hindi": "छोटा और दमदार हिंदी चैप्टर नाम (3-5 words)",
-          "title_en": "Short English label for YouTube timestamp",
-          "goal": "Is chapter mein kaunsi kahani, example, aur open-loop cover hoga"
-        }}
-      ]
-    }}
-    """
-    blueprint = gemini_json(prompt)
-    if len(blueprint.get("chapters", [])) < 5:
-        raise RuntimeError("Blueprint mein 5 chapters nahi aaye.")
-    return blueprint
-
-
-# --- STEP 2: WRITE EACH CHAPTER SEPARATELY (12 Scenes/Chapter = 60 Scenes = ~10-13 Min) ---
-def write_chapter_scenes(blueprint, chapter, prev_ending=""):
-    prompt = f"""
-    Tum Hindi ke best conversational storyteller ho. Ek dost ki tarah baat karo—koi boring lecture ya bhari-bharkam kitabi bhasha nahi!
-    Topic: {blueprint['topic']}
-    Chapter {chapter['chapter_num']}/5: {chapter['title_hindi']}
-    Chapter Goal: {chapter['goal']}
-    Visual Style Bible: {blueprint['visual_style']}
-    Pichle chapter ki aakhiri line: "{prev_ending}"
-
-    STRICT ANTI-BOREDOM RULES:
-    1. Is chapter ke liye exact **12 tej-raftar scenes** likho (har scene mein **22 se 30 Hindi words**).
-    2. Bolchaal ki natural Hindi-Urdu use karo, chhote punchy vakya aur natural pauses (`...`, `—`, `?`) daalo taaki voice insaan jaisi lage.
-    3. Har 4 scenes ke baad ek **Pattern Interrupt / Curiosity Re-Hook** daalo (jaise "लेकिन रुकिए...", "यहीं पर पूरा खेल पलट जाता है...", "ज़रा एक पल के लिए सोचो...").
-    4. Rozmarra ke relatable examples daalo (naya phone, raat ko overthinking, cinema hall ka parda, traffic ka gussa).
-    5. JSON ke andar double quotes (`"`) ka use mat karna, single quotes (`'`) use karna.
-    6. Har scene ke liye choose karo:
-       - "speaker": "narrator", "sage", "seeker", ya "female"
-       - "mood": "hook", "intense", "calm", ya "reflection"
-       - "overlay_type":
-         * "quote" -> jab koi zabardast dialogue ya shloka ho (chapter mein 2-3 scenes). "overlay_text" mein max 10 Hindi words.
-         * "keyword" -> jab koi bada concept aaye (chapter mein 2 scenes, jaise "साक्षी भाव", "अहंकार का जाल"). "overlay_text" mein 1-3 words.
-         * "none" -> baaki scenes mein clean full-screen visual ("overlay_text": "").
-    7. "image_prompt": Bright, clear, visually rich English scene description (well-lit warm sunlight, lamps, palaces, temples, expressive characters — NO dark/pitch-black shadows, NO blood/gore, NO text).
-
-    Sirf valid JSON return karo:
-    {{
-      "scenes": [
+        {{"chapter_num": 1, "title_hindi": "चैप्टर 1 नाम", "title_en": "Chapter 1", "goal": "..."}},
+        {{"chapter_num": 2, "title_hindi": "चैप्टर 2 नाम", "title_en": "Chapter 2", "goal": "..."}},
+        {{"chapter_num": 3, "title_hindi": "चैप्टर 3 नाम", "title_en": "Chapter 3", "goal": "..."}},
+        {{"chapter_num": 4, "title_hindi": "चैप्टर 4 नाम", "title_en": "Chapter 4", "goal": "..."}},
+        {{"chapter_num": 5, "title_hindi": "चैप्टर 5 नाम", "title_en": "Chapter 5", "goal": "..."}}
+      ],
+      "chapter_1_scenes": [
         {{
           "speaker": "narrator",
           "mood": "hook",
           "overlay_type": "none",
           "overlay_text": "",
           "text": "सोचो... एक इंसान के पास दुनिया की हर दौलत है, फिर भी रात को उसे नींद नहीं आती। आखिर इसके पीछे असली कारण क्या है?",
-          "image_prompt": "Warm sunlit wide shot of a grand ancient Indian palace courtyard with a thoughtful king looking over golden pillars and blooming courtyard trees, rich vivid colors, clear details"
+          "image_prompt": "Warm sunlit wide shot of a grand ancient Indian palace courtyard with a thoughtful king looking over golden pillars, rich vivid colors"
         }}
-      ]
+      ],
+      "chapter_2_scenes": []
     }}
     """
     data = gemini_json(prompt)
-    return data.get("scenes", [])[:12]
+    if len(data.get("chapters", [])) < 5 or not data.get("chapter_1_scenes"):
+        raise RuntimeError("Part 1 blueprint incomplete aaya.")
+    return data
 
 
-def write_short_script(blueprint):
+# --- CALL 2 OF 3: CHAPTERS 3 & 4 (24 SCENES) ---
+def generate_part2_chapters_3_and_4(blueprint, prev_ending):
+    ch3 = blueprint["chapters"][2]
+    ch4 = blueprint["chapters"][3]
     prompt = f"""
-    Topic "{blueprint['topic']}" ke sabse chaunkane wale 45-second YouTube Short ke liye **7 punchy vertical scenes** likho.
-    Har scene mein 14-20 Hindi words hon. Pehli line 2 second mein viewer ko rok le.
-    Visual Style (bright and clear): {blueprint['visual_style']}
+    Tum Hindi ke best conversational storyteller ho. Kahani ko aage badhao—ek dost ki tarah baat karo!
+    Topic: {blueprint['topic']}
+    Visual Style: {blueprint['visual_style']}
+    Pichli line: "{prev_ending}"
+
+    Chapter 3 ({ch3['title_hindi']}): {ch3['goal']}
+    Chapter 4 ({ch4['title_hindi']}): {ch4['goal']}
+
+    RULES:
+    1. **chapter_3_scenes** mein exact **12 scenes** aur **chapter_4_scenes** mein exact **12 scenes** likho (total 24 scenes).
+    2. Har scene mein **22 se 30 Hindi words** hon. Rozmarra ke relatable examples (naya phone, raat ko overthinking, cinema hall ka parda) aur har 4 scenes par curiosity re-hook daalo.
+    3. JSON ke andar double quotes (`"`) mat use karna, single quotes (`'`) use karna.
+    4. Bright, warm golden-hour English `image_prompt` likho (no dark shadows, no text).
 
     Sirf valid JSON return karo:
     {{
+      "chapter_3_scenes": [
+        {{
+          "speaker": "narrator",
+          "mood": "calm",
+          "overlay_type": "keyword",
+          "overlay_text": "असली रहस्य",
+          "text": "...",
+          "image_prompt": "..."
+        }}
+      ],
+      "chapter_4_scenes": []
+    }}
+    """
+    return gemini_json(prompt)
+
+
+# --- CALL 3 OF 3: CHAPTER 5 (12 SCENES) + MATCHING SHORT (7 SCENES) ---
+def generate_part3_chapter5_and_short(blueprint, prev_ending):
+    ch5 = blueprint["chapters"][4]
+    prompt = f"""
+    Tum Hindi ke best conversational storyteller ho. Kahani ka zabardast climax aur practical ending likho!
+    Topic: {blueprint['topic']}
+    Visual Style: {blueprint['visual_style']}
+    Pichli line: "{prev_ending}"
+
+    Chapter 5 ({ch5['title_hindi']}): {ch5['goal']}
+
+    RULES:
+    1. **chapter_5_scenes** mein exact **12 scenes** likho (har scene mein 22-30 Hindi words)—aaj ki zindagi mein utaarne ke 3 aasan tarike + aakhir mein viewers ke liye ek comment question.
+    2. **short_scenes** mein isi topic ke sabse chaunkane wale 45-second YouTube Short ke liye **7 punchy vertical scenes** likho (14-20 Hindi words/scene).
+    3. JSON ke andar double quotes (`"`) mat use karna, single quotes (`'`) use karna.
+
+    Sirf valid JSON return karo:
+    {{
+      "chapter_5_scenes": [
+        {{
+          "speaker": "narrator",
+          "mood": "reflection",
+          "overlay_type": "none",
+          "overlay_text": "",
+          "text": "...",
+          "image_prompt": "..."
+        }}
+      ],
       "short_title": "Catchy Hindi Short Title (under 55 chars)",
-      "scenes": [
+      "short_scenes": [
         {{
           "speaker": "narrator",
           "mood": "hook",
@@ -266,7 +352,7 @@ def write_short_script(blueprint):
     return gemini_json(prompt)
 
 
-# --- AUDIO ENGINE: RESILIENT EDGE-TTS (5 RETRIES + GTTS FALLBACK) + STUDIO MASTERING ---
+# --- AUDIO ENGINE: RESILIENT EDGE-TTS + GTTS FALLBACK + STUDIO MASTERING ---
 def clean_tts_text(text):
     t = (text or "").replace("—", ", ").replace("–", ", ").replace("*", "").replace("#", "")
     t = re.sub(r"\s+", " ", t).strip()
@@ -306,7 +392,7 @@ async def create_studio_voice(text, speaker, mood, output_wav):
             await asyncio.sleep(wait_sec)
 
     if not tts_success:
-        print("  Switching to gTTS backup for this scene so run continues smoothly...")
+        print("  Switching to gTTS backup for this scene...")
         tts_obj = gTTS(text=clean_text, lang="hi", slow=False)
         tts_obj.save(raw_mp3)
         used_gtts = True
@@ -734,6 +820,68 @@ def upload_to_youtube(video_file, title, description, tags):
             time.sleep(10)
 
 
+async def render_chapter_block(c_num, chap, scenes, style_bible, all_clips, timestamps_lines, current_sec, global_scene_idx, last_valid_img, is_final_chapter=False):
+    if not scenes:
+        return current_sec, global_scene_idx, last_valid_img, ""
+
+    print(f"\n--- Rendering Chapter {c_num}/5: {chap['title_hindi']} ({len(scenes)} scenes) ---")
+    timestamps_lines.append(f"{format_timestamp(current_sec)} {chap['title_en']} ({chap['title_hindi']})")
+
+    first_chap_img = f"work/chap_first_{c_num}.jpg"
+    ok_first = download_artwork(
+        scenes[0]["image_prompt"], style_bible, first_chap_img,
+        seed=4000 + c_num * 97, prev_valid_img=last_valid_img, width=1280, height=720
+    )
+    if ok_first:
+        last_valid_img = first_chap_img
+
+    if c_num > 1:
+        card_mp4 = f"work/card_{c_num}.mp4"
+        card_dur = render_chapter_card(c_num, chap["title_hindi"], first_chap_img, card_mp4)
+        all_clips.append(card_mp4)
+        current_sec += card_dur
+
+    prev_ending = ""
+    for s_pos, s in enumerate(scenes):
+        global_scene_idx += 1
+        is_first_overall = (global_scene_idx == 1)
+        is_last_overall = (is_final_chapter and s_pos == len(scenes) - 1)
+        print(f"  Scene {global_scene_idx}: [{s.get('mood','calm')}] {s.get('overlay_type','none')}")
+
+        aud = f"work/aud_{global_scene_idx}.wav"
+        img = f"work/img_{global_scene_idx}.jpg"
+        ass = f"work/sub_{global_scene_idx}.ass"
+        vid = f"work/vid_{global_scene_idx}.mp4"
+
+        await create_studio_voice(s["text"], s.get("speaker", "narrator"), s.get("mood", "calm"), aud)
+        dur = get_duration(aud)
+
+        if s_pos == 0 and os.path.exists(first_chap_img):
+            img = first_chap_img
+        else:
+            ok = download_artwork(
+                s["image_prompt"], style_bible, img,
+                seed=5000 + global_scene_idx * 13, prev_valid_img=last_valid_img, width=1280, height=720
+            )
+            if ok:
+                last_valid_img = img
+
+        ass_file = write_ass_overlay(
+            ass, s.get("overlay_type", "none"), s.get("overlay_text", ""), dur, is_vertical=False
+        )
+        render_scene_clip(
+            img, aud, ass_file, vid, dur, global_scene_idx,
+            is_vertical=False, is_first=is_first_overall, is_last=is_last_overall
+        )
+
+        all_clips.append(vid)
+        current_sec += dur
+        prev_ending = s["text"]
+        time.sleep(0.6)
+
+    return current_sec, global_scene_idx, last_valid_img, prev_ending
+
+
 async def main():
     os.makedirs("work", exist_ok=True)
     print("0. Warm ambient BGM & SFX taiyaar ho rahe hain...")
@@ -745,154 +893,119 @@ async def main():
     past_report = analyze_past_videos(yt, history)
     past_topics = [v["topic"] for v in history.get("videos", [])]
 
-    print("1. Master 5-Chapter Documentary Blueprint ban raha hai...")
-    blueprint = plan_episode(past_report, past_topics, history)
-    print(f"Chosen Topic: {blueprint['topic']}")
-    print(f"Title: {blueprint['title']}")
+    print("1. AI Call 1/3: Blueprint + Chapters 1 & 2 likhe ja rahe hain...")
+    part1 = generate_part1_blueprint_and_chapters(past_report, past_topics, history)
+    print(f"Chosen Topic: {part1['topic']}")
+    print(f"Title: {part1['title']}")
 
     all_clips = []
     timestamps_lines = []
     current_sec = 0.0
     global_scene_idx = 0
-    prev_ending = ""
     last_valid_img = None
 
-    total_chapters = len(blueprint["chapters"])
-    for c_idx, chap in enumerate(blueprint["chapters"]):
-        c_num = chap["chapter_num"]
-        print(f"\n--- Chapter {c_num}/{total_chapters}: {chap['title_hindi']} ---")
+    # Render Chapters 1 & 2
+    current_sec, global_scene_idx, last_valid_img, prev_ending = await render_chapter_block(
+        1, part1["chapters"][0], part1.get("chapter_1_scenes", [])[:12],
+        part1["visual_style"], all_clips, timestamps_lines, current_sec, global_scene_idx, last_valid_img
+    )
+    current_sec, global_scene_idx, last_valid_img, prev_ending = await render_chapter_block(
+        2, part1["chapters"][1], part1.get("chapter_2_scenes", [])[:12],
+        part1["visual_style"], all_clips, timestamps_lines, current_sec, global_scene_idx, last_valid_img
+    )
 
-        try:
-            scenes = write_chapter_scenes(blueprint, chap, prev_ending=prev_ending)
-        except Exception as chap_err:
-            print(f"Chapter {c_num} script skip hua ({chap_err}) — ab tak bane hue chapters se video complete kar rahe hain...")
-            if len(all_clips) >= 12:
-                break
-            raise
-
-        if not scenes:
-            continue
-
-        timestamps_lines.append(f"{format_timestamp(current_sec)} {chap['title_en']} ({chap['title_hindi']})")
-
-        first_chap_img = f"work/chap_first_{c_num}.jpg"
-        ok_first = download_artwork(
-            scenes[0]["image_prompt"], blueprint["visual_style"], first_chap_img,
-            seed=4000 + c_num * 97, prev_valid_img=last_valid_img, width=1280, height=720
+    # AI Call 2/3: Chapters 3 & 4
+    part3 = {}
+    try:
+        print("\n2. AI Call 2/3: Chapters 3 & 4 likhe ja rahe hain...")
+        part2 = generate_part2_chapters_3_and_4(part1, prev_ending)
+        current_sec, global_scene_idx, last_valid_img, prev_ending = await render_chapter_block(
+            3, part1["chapters"][2], part2.get("chapter_3_scenes", [])[:12],
+            part1["visual_style"], all_clips, timestamps_lines, current_sec, global_scene_idx, last_valid_img
         )
-        if ok_first:
-            last_valid_img = first_chap_img
+        current_sec, global_scene_idx, last_valid_img, prev_ending = await render_chapter_block(
+            4, part1["chapters"][3], part2.get("chapter_4_scenes", [])[:12],
+            part1["visual_style"], all_clips, timestamps_lines, current_sec, global_scene_idx, last_valid_img
+        )
 
-        if c_num > 1:
-            card_mp4 = f"work/card_{c_num}.mp4"
-            card_dur = render_chapter_card(c_num, chap["title_hindi"], first_chap_img, card_mp4)
-            all_clips.append(card_mp4)
-            current_sec += card_dur
+        # AI Call 3/3: Chapter 5 + Short
+        print("\n3. AI Call 3/3: Chapter 5 + Short likhe ja rahe hain...")
+        part3 = generate_part3_chapter5_and_short(part1, prev_ending)
+        current_sec, global_scene_idx, last_valid_img, prev_ending = await render_chapter_block(
+            5, part1["chapters"][4], part3.get("chapter_5_scenes", [])[:12],
+            part1["visual_style"], all_clips, timestamps_lines, current_sec, global_scene_idx, last_valid_img,
+            is_final_chapter=True
+        )
+    except Exception as mid_err:
+        print(f"Aage ke chapters quota ki wajah se skip hue ({mid_err}) — ab tak bane hue chapters ko upload kar rahe hain...")
 
-        for s_pos, s in enumerate(scenes):
-            global_scene_idx += 1
-            is_first_overall = (global_scene_idx == 1)
-            is_last_overall = (c_idx == total_chapters - 1 and s_pos == len(scenes) - 1)
-            print(f"  Scene {global_scene_idx}: [{s.get('mood','calm')}] {s.get('overlay_type','none')}")
-
-            aud = f"work/aud_{global_scene_idx}.wav"
-            img = f"work/img_{global_scene_idx}.jpg"
-            ass = f"work/sub_{global_scene_idx}.ass"
-            vid = f"work/vid_{global_scene_idx}.mp4"
-
-            await create_studio_voice(s["text"], s.get("speaker", "narrator"), s.get("mood", "calm"), aud)
-            dur = get_duration(aud)
-
-            if s_pos == 0 and os.path.exists(first_chap_img):
-                img = first_chap_img
-            else:
-                ok = download_artwork(
-                    s["image_prompt"], blueprint["visual_style"], img,
-                    seed=5000 + global_scene_idx * 13, prev_valid_img=last_valid_img, width=1280, height=720
-                )
-                if ok:
-                    last_valid_img = img
-
-            ass_file = write_ass_overlay(
-                ass, s.get("overlay_type", "none"), s.get("overlay_text", ""), dur, is_vertical=False
-            )
-            render_scene_clip(
-                img, aud, ass_file, vid, dur, global_scene_idx,
-                is_vertical=False, is_first=is_first_overall, is_last=is_last_overall
-            )
-
-            all_clips.append(vid)
-            current_sec += dur
-            prev_ending = s["text"]
-            time.sleep(0.8)
-
-    print("\n2. Final Documentary merge ho rahi hai...")
+    print("\n4. Final Documentary merge ho rahi hai...")
     long_mp4 = "long_final.mp4"
     merge_with_bgm(all_clips, long_mp4, bgm_path="bgm.wav")
 
     full_description = (
-        f"{blueprint['description_intro']}\n\n"
+        f"{part1['description_intro']}\n\n"
         f"Timestamps:\n" + "\n".join(timestamps_lines) + "\n\n"
         f"#HindiDocumentary #IndianPhilosophy #PsychologyHindi #Storytelling"
     )
 
-    print("3. Long Video YouTube par Private upload ho raha hai...")
+    print("5. Long Video YouTube par Private upload ho raha hai...")
     video_id = upload_to_youtube(
-        long_mp4, blueprint["title"], full_description, blueprint.get("tags", [])
+        long_mp4, part1["title"], full_description, part1.get("tags", [])
     )
     print(f"Long Video Uploaded! ID: {video_id}")
 
     # Build matching high-retention 9:16 Short
     short_id = None
     try:
-        print("4. Matching 9:16 Short ban kar upload ho raha hai...")
-        short_data = write_short_script(blueprint)
-        short_clips = []
-        last_short_img = None
-        short_scenes = short_data.get("scenes", [])[:7]
-        for idx, s in enumerate(short_scenes):
-            aud = f"work/s_aud_{idx}.wav"
-            img = f"work/s_img_{idx}.jpg"
-            ass = f"work/s_sub_{idx}.ass"
-            vid = f"work/s_vid_{idx}.mp4"
+        short_scenes = part3.get("short_scenes", [])[:7]
+        if short_scenes:
+            print("6. Matching 9:16 Short ban kar upload ho raha hai...")
+            short_clips = []
+            last_short_img = None
+            for idx, s in enumerate(short_scenes):
+                aud = f"work/s_aud_{idx}.wav"
+                img = f"work/s_img_{idx}.jpg"
+                ass = f"work/s_sub_{idx}.ass"
+                vid = f"work/s_vid_{idx}.mp4"
 
-            await create_studio_voice(s["text"], s.get("speaker", "narrator"), s.get("mood", "hook"), aud)
-            dur = get_duration(aud)
-            ok = download_artwork(
-                s["image_prompt"], blueprint["visual_style"], img,
-                seed=9000 + idx * 17, prev_valid_img=last_short_img, width=720, height=1280
-            )
-            if ok:
-                last_short_img = img
-            ass_file = write_ass_overlay(
-                ass, s.get("overlay_type", "keyword"), s.get("overlay_text", ""), dur, is_vertical=True
-            )
-            render_scene_clip(
-                img, aud, ass_file, vid, dur, idx + 1,
-                is_vertical=True, is_first=(idx == 0), is_last=(idx == len(short_scenes) - 1)
-            )
-            short_clips.append(vid)
-            time.sleep(0.8)
+                await create_studio_voice(s["text"], s.get("speaker", "narrator"), s.get("mood", "hook"), aud)
+                dur = get_duration(aud)
+                ok = download_artwork(
+                    s["image_prompt"], part1["visual_style"], img,
+                    seed=9000 + idx * 17, prev_valid_img=last_short_img, width=720, height=1280
+                )
+                if ok:
+                    last_short_img = img
+                ass_file = write_ass_overlay(
+                    ass, s.get("overlay_type", "keyword"), s.get("overlay_text", ""), dur, is_vertical=True
+                )
+                render_scene_clip(
+                    img, aud, ass_file, vid, dur, idx + 1,
+                    is_vertical=True, is_first=(idx == 0), is_last=(idx == len(short_scenes) - 1)
+                )
+                short_clips.append(vid)
+                time.sleep(0.6)
 
-        if short_clips:
-            short_mp4 = "short_final.mp4"
-            merge_with_bgm(short_clips, short_mp4, bgm_path="bgm.wav")
-            short_title = f"{short_data.get('short_title', blueprint['topic'])} #Shorts"
-            short_desc = f"{blueprint['description_intro']}\n\nFull Video: https://youtu.be/{video_id}\n#Shorts #HindiStory"
-            short_id = upload_to_youtube(short_mp4, short_title, short_desc, blueprint.get("tags", []))
-            print(f"Short Uploaded! ID: {short_id}")
+            if short_clips:
+                short_mp4 = "short_final.mp4"
+                merge_with_bgm(short_clips, short_mp4, bgm_path="bgm.wav")
+                short_title = f"{part3.get('short_title', part1['topic'])} #Shorts"
+                short_desc = f"{part1['description_intro']}\n\nFull Video: https://youtu.be/{video_id}\n#Shorts #HindiStory"
+                short_id = upload_to_youtube(short_mp4, short_title, short_desc, part1.get("tags", []))
+                print(f"Short Uploaded! ID: {short_id}")
     except Exception as e:
         print(f"Short skip hua (Long video safe hai): {e}")
 
     ist_time = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p IST")
     history["niche"] = NICHE
-    history["next_topic_plan"] = blueprint.get("next_topic_plan", {})
+    history["next_topic_plan"] = part1.get("next_topic_plan", {})
     history["videos"].append({
-        "topic": blueprint["topic"],
-        "title": blueprint["title"],
+        "topic": part1["topic"],
+        "title": part1["title"],
         "video_id": video_id,
         "short_id": short_id,
-        "analysis_note": blueprint["analysis_note"],
+        "analysis_note": part1["analysis_note"],
         "created_at": ist_time,
     })
     save_history(history)
